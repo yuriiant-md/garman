@@ -11,6 +11,7 @@ from mcp.client.stdio import StdioServerParameters
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
+from src.agents.tools import load_tool_description
 from src.documents import contract
 from src.servers import contract_access
 from src.servers.contract_access import ContractShelf
@@ -79,7 +80,8 @@ async def test_the_tools_come_with_their_yaml_description_version_and_read_only_
     for tool in tools:
         yaml_text = (TOOLS_DIR / f"{tool.name}.yaml").read_text(encoding="utf-8")
         assert tool.description is not None and tool.description.splitlines()[0] in yaml_text
-        assert tool.meta == {"version": "v1"}
+        version = load_tool_description(TOOLS_DIR / f"{tool.name}.yaml").version
+        assert tool.meta == {"version": version}
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.open_world_hint is False
@@ -127,7 +129,20 @@ async def test_get_clause_returns_the_clause_with_its_section_and_pages(
         "section": "2. Ціна",
         "pages": [3],
         "text": "2.2. Пеня 0,1% за кожен день прострочення.",
+        "amendments": [],
     }
+
+
+async def test_get_clause_names_the_additional_agreements_to_the_contract(
+    server: MCPServer, root: Path
+) -> None:
+    (root / "farmer_a" / "k_001_du1.pdf").write_bytes(b"%PDF-1.7")
+
+    async with Client(server) as client:
+        result = await client.call_tool("get_clause", {"contract_id": "k_001", "clause": "2.2"})
+
+    assert result.structured_content is not None
+    assert result.structured_content["amendments"] == ["k_001_du1"]
 
 
 # --- refusals

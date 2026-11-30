@@ -21,6 +21,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from scripts.render_contracts import SYNTHETIC_FOLDER
 from src.documents.masking import EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME, EXTRA_NAMES_NAME
 from src.rag.sources import DocFormat, DocType, Source, load_sources
 from src.servers.contract_access import ID_PATTERN
@@ -111,13 +112,24 @@ def _parse_row(path: Path, line: int, row: dict[str | None, str | None]) -> Farm
 def _pdf(contract_id: str, by_id: dict[str, Source], raw_root: Path) -> Path:
     source = by_id.get(contract_id)
     if source is None:
-        raise ValueError(f"{contract_id} is not in the corpus list (rag_sources.csv)")
+        return _synthetic_pdf(contract_id, raw_root)
     if source.doc_type is not DocType.CONTRACT or source.format is not DocFormat.PDF:
         kind = f"{source.doc_type} ({source.format})"
         raise ValueError(f"{contract_id} is a {kind}, not a PDF contract")
     pdf = raw_root / source.raw_path
     if not pdf.is_file():
         raise FileNotFoundError(f"{contract_id}: no PDF at {pdf}")
+    return pdf
+
+
+def _synthetic_pdf(contract_id: str, raw_root: Path) -> Path:
+    """A contract written for the tasks (#27), not of the corpus: rendered by render_contracts."""
+    pdf = raw_root / SYNTHETIC_FOLDER / f"{contract_id}{PDF_SUFFIX}"
+    if not pdf.is_file():
+        raise ValueError(
+            f"{contract_id} is not in the corpus list (rag_sources.csv) nor rendered in "
+            f"{pdf.parent}: run scripts.render_contracts"
+        )
     return pdf
 
 

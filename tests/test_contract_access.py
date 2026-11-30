@@ -309,6 +309,46 @@ def test_the_clause_text_is_masked(
     assert shelf.clause("k_001", "1.1").text == "1.1. Продавець ТОВ «Агро», код [ЄДРПОУ]."
 
 
+def test_a_clause_lists_the_additional_agreements_on_the_farmers_shelf_by_number(
+    root: Path, shelf: ContractShelf
+) -> None:
+    for name in ("k_001_du10", "k_001_du2", "k_001_du1"):
+        (root / "farmer_a" / f"{name}.pdf").write_bytes(b"%PDF-1.7")
+
+    assert shelf.clause("k_001", "2.2").amendments == ("k_001_du1", "k_001_du2", "k_001_du10")
+
+
+def test_a_clause_of_a_contract_with_no_agreements_lists_none(shelf: ContractShelf) -> None:
+    assert shelf.clause("k_001", "2.2").amendments == ()
+
+
+@pytest.mark.parametrize(
+    ("farmer", "name"),
+    [
+        ("farmer_a", "k_002_du1"),  # another contract's
+        ("farmer_a", "k_0010_du1"),  # a longer id that starts alike
+        ("farmer_a", "k_001_dux"),  # no number
+        ("farmer_a", "k_001_du1_scan"),  # more after the number
+        ("farmer_a", "k_001_du0"),  # no agreement 0
+        ("farmer_a", "k_001_du01"),  # a second name of du1: which one is the last?
+        ("farmer_a", "k_001_du100"),  # three digits
+        ("farmer_b", "k_001_du3"),  # another farmer's folder
+    ],
+)
+def test_only_the_contracts_own_agreements_are_listed(
+    root: Path, shelf: ContractShelf, farmer: str, name: str
+) -> None:
+    (root / farmer / f"{name}.pdf").write_bytes(b"%PDF-1.7")
+
+    assert shelf.clause("k_001", "2.2").amendments == ()
+
+
+def test_an_agreement_is_not_listed_when_it_is_not_a_pdf(root: Path, shelf: ContractShelf) -> None:
+    (root / "farmer_a" / "k_001_du1.txt").write_text("1.1. Інше.", encoding="utf-8")
+
+    assert shelf.clause("k_001", "2.2").amendments == ()
+
+
 def test_an_unknown_clause_number_is_not_found_with_404(shelf: ContractShelf) -> None:
     with pytest.raises(NotFound, match="404.*9.9"):
         shelf.clause("k_001", "9.9")

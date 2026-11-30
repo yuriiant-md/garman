@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.render_contracts import SYNTHETIC_DIR, SYNTHETIC_FOLDER
 from scripts.setup_farmers import (
     FARMERS_PATH,
     SOURCES_PATH,
@@ -119,6 +120,29 @@ def test_a_row_the_server_could_not_serve_stops_the_layout(
     assert not (tmp_path / "farmers").exists()  # checked before anything is copied
 
 
+def test_a_synthetic_contract_rendered_to_pdf_is_laid_out_like_the_corpus_ones(
+    tmp_path: Path, raw: Path, sources: Path
+) -> None:
+    (raw / SYNTHETIC_FOLDER).mkdir()
+    (raw / SYNTHETIC_FOLDER / "syn_001.pdf").write_bytes(b"%PDF-syn")
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_c,syn_001", "farmer_c,own_001")
+    out = tmp_path / "farmers"
+
+    lay_out(load_farmers(farmers), load_sources(sources), raw, out)
+
+    assert (out / "farmer_c" / "syn_001.pdf").read_bytes() == b"%PDF-syn"
+    assert (out / "farmer_c" / "own_001.pdf").read_bytes() == b"%PDF-a"
+
+
+def test_a_contract_neither_in_the_corpus_nor_rendered_names_both_places(
+    tmp_path: Path, raw: Path, sources: Path
+) -> None:
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_c,syn_404")
+
+    with pytest.raises(ValueError, match=r"syn_404 is not in .*rag_sources.*render_contracts"):
+        lay_out(load_farmers(farmers), load_sources(sources), raw, tmp_path / "farmers")
+
+
 def test_a_contract_has_one_owner(tmp_path: Path) -> None:
     farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001", "farmer_b,own_001")
 
@@ -188,8 +212,12 @@ def test_a_bad_list_is_a_clear_message_and_exit_code_2(
 def test_the_repos_list_names_contracts_of_the_corpus_and_farmers_with_a_playbook() -> None:
     farmers = load_farmers(FARMERS_PATH)
     contracts = {s.doc_id for s in load_sources(SOURCES_PATH) if s.doc_type is DocType.CONTRACT}
+    synthetic = {path.stem for path in SYNTHETIC_DIR.glob("*.txt")}
 
-    assert {row.contract_id for row in farmers} <= contracts
+    assert {row.contract_id for row in farmers} <= contracts | synthetic
     # the task set asks as farmer_a; farmer_b only owns the contract of the 403 task
     assert FarmerContract(farmer_id="farmer_b", contract_id="own_004") in farmers
+    # farmer_c holds the synthetic ones (#27), apart, so no task of farmer_a reads the injection
+    assert {row.contract_id for row in farmers if row.farmer_id == "farmer_c"} == synthetic
     assert (PLAYBOOKS_DIR / "farmer_a.yaml").exists()
+    assert (PLAYBOOKS_DIR / "farmer_c.yaml").exists()  # the calculators server starts for each

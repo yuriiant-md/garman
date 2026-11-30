@@ -27,6 +27,10 @@ from src.rag.structure import CLAUSE_REF, Unit
 ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, slashes or spaces
 # "7.3", "10.6.1": the number only, no "п."; [0-9], not \d, which takes Arabic and other digits
 CLAUSE_PATTERN = r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,3}"
+# An additional agreement to a contract is filed as <contract_id>_du<N>.pdf ("додаткова угода"):
+# k_001_du1 changes k_001. The number orders them; the dates are in the text, for the model.
+# 1-99 with no leading zero: du01 next to du1 would make two agreements no. 1.
+AMENDMENT_SUFFIX = r"_du([1-9][0-9]?)"
 PREVIEW_CHARS = 80  # of a clause in the outline: enough to choose, too little to answer from
 # Contracts kept read: a farmer has a handful. list_contracts reads every one of them, so a shelf
 # of more than CACHE_SIZE is read again in full on each list (deferred: review M2 of #22).
@@ -71,6 +75,9 @@ class Clause(_Model):
     section: str | None
     pages: tuple[int, ...]
     text: str
+    # additional agreements to the contract on the farmer's shelf, by number: a later one may
+    # set this clause anew, so the clause alone is not the answer (#27)
+    amendments: tuple[str, ...] = ()
 
 
 class _Numbered(NamedTuple):
@@ -118,8 +125,19 @@ class ContractShelf:
                     section=item.unit.section,
                     pages=item.unit.pages,
                     text=item.unit.text,
+                    amendments=self._amendments(contract_id),
                 )
         raise NotFound(f"404 not found: no clause {number} in contract {contract_id}")
+
+    def _amendments(self, contract_id: str) -> tuple[str, ...]:
+        """The farmer's own agreements to the contract, by their number: du2 before du10."""
+        pattern = re.compile(re.escape(contract_id) + AMENDMENT_SUFFIX)
+        numbered = (
+            (int(match.group(1)), path.stem)
+            for path in self._own_files()
+            if (match := pattern.fullmatch(path.stem))
+        )
+        return tuple(stem for _, stem in sorted(numbered))
 
     def require(self, contract_id: str) -> None:
         """Pass the farmer's own contract, without reading it; refuse any other as _path does."""

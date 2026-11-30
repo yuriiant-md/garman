@@ -53,8 +53,10 @@ ask: qdrant
 	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.ask_rag --ids $(IDS)
 
 # Stage 3: the farmers' contracts for the MCP server `contracts`, copied from data/raw/ as
-# data/farmers.csv lists them (data/raw/farmers/, never in git).
+# data/farmers.csv lists them (data/raw/farmers/, never in git). The synthetic ones of the #27
+# tasks are rendered from data/synthetic_contracts/*.txt to PDF first.
 farmers:
+	uv run python -m scripts.render_contracts
 	uv run python -m scripts.setup_farmers
 
 # Stage 3, paid (about $0.003 a task on Haiku 5.5): the agent's task set on the real model,

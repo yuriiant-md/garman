@@ -322,7 +322,7 @@ def test_the_agent_gets_a_403_as_an_error_result_and_the_run_goes_on(
     trace = make_agent(model, connection).run("Яка пеня в договорі k_900?")
 
     call = trace.steps[0].tool_calls[0]
-    assert call.tool_version == "v1"
+    assert call.tool_version == load_tool_description(TOOLS_DIR / "get_clause.yaml").version
     assert call.error is not None and "403" in call.error
     assert "403 access denied: contract k_900 is not yours" in call.error
     assert not call.error.startswith("ToolRefused")  # the server's text as is, not our wrapper

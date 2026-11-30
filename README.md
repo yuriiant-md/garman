@@ -580,6 +580,8 @@ src/documents/
   pdf.py                   the text layer of a PDF; page numbers, headers and footers removed
   masking.py               personal data in contracts, laws and decisions becomes tags like [ПІБ]; the farmer's own details too, and back
   contract.py              a contract PDF: masked pages and its clauses, for stage 2 and the contracts server
+src/llm/                   one model call with its check and one fix (#4): new calls go through it, the four older copies after the hand-in
+  calls.py                 call_with_one_fix keeps the first paid reply when the fix request fails; ModelCallError, never the SDK's classes
 src/tools/                 stage 3 calculators: money in plain Python, never by the model
   money.py                 Decimal arithmetic: rounding to the kopeck, the cost of waiting, banking days
   playbook.py              reads a farmer's playbook and configs/rates.yaml; dated numbers, stale after 30 days

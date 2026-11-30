@@ -47,8 +47,17 @@ class Limits(BaseModel):
     request_timeout_s: float = Field(gt=0)  # the whole request
 
 
+class FeedbackConfig(BaseModel):
+    """Which of the farmer's corrections go to the model (feedback.py)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ttl_days: PositiveInt  # days a correction is sent from the day it was made
+    max_corrections: PositiveInt  # the last ones sent with every request
+
+
 class MemoryConfig(BaseModel):
-    """What the agent remembers: the dialogue of a conversation and the farmer's profile."""
+    """What the agent remembers: the dialogue, the farmer's profile and their corrections."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -59,6 +68,7 @@ class MemoryConfig(BaseModel):
     summary_max_tokens: int = Field(gt=0)
     keep_turns: int = Field(gt=0)  # the last turns kept word for word when the rest is summarized
     fact_ttl_days: dict[FactKey, PositiveInt]  # days a fact of the profile lives (profile.py)
+    feedback: FeedbackConfig
 
     @model_validator(mode="after")
     def _every_fact_has_a_ttl(self) -> Self:

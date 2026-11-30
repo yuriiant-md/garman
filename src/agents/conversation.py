@@ -5,9 +5,14 @@ request what the agent remembers:
 - the dialogue of this conversation (memory.py): its summary and last turns go before the
   question as messages; the turns over the cap are summarized first, by one more model call;
 - the farmer's profile (profile.py): the facts the farmer said yes to in earlier sessions, read
-  anew for each question, so a fact remembered a moment ago is already there.
-Only the profile goes after the system prompt (`context`): the farmer confirmed every fact of
-it, one line each. The summary is the model's own text and stays among the messages, as data.
+  anew for each question, so a fact remembered a moment ago is already there;
+- the farmer's corrections of earlier answers (feedback.py), the last few, read anew as well.
+Only the profile and the corrections go after the system prompt (`context`): both are the
+farmer's own words, one line each. The summary is the model's own text and stays among the
+messages, as data.
+
+record_feedback() writes the farmer's rating or correction of an answer; the bot calls it, not
+the model, so no document can write a correction.
 
 The functions take a Dialogue and return a new one; nothing is kept between calls but the
 profile file. A session is a new Dialogue; a new agent may serve it, only the profile carries
@@ -17,9 +22,9 @@ A turn enters the dialogue when the request ends: a request waiting for the farm
 nothing until confirm(). A partial answer enters as its first line only: the tool results it
 quotes stay in the trace, not in every later call.
 
-A profile that cannot be read (a broken row, a file locked past the wait, a folder that cannot
-be made) is logged and the question is answered without it: a farmer asking about a contract
-should not wait for a repair of the memory.
+A profile or feedback that cannot be read (a broken row, a file locked past the wait, a folder
+that cannot be made) is logged and the question is answered without it: a farmer asking about a
+contract should not wait for a repair of the memory.
 """
 
 import logging
@@ -29,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from src.agents.feedback import BrokenFeedback, Feedback, FeedbackStore, Rating
 from src.agents.graph import PARTIAL_HEADERS, Agent
 from src.agents.limits import StopReason
 from src.agents.memory import Dialogue, Summarizer
@@ -40,6 +46,11 @@ PROFILE_NOTE = (
     "Facts the farmer confirmed in earlier conversations, with the day each was written. "
     "They are background: what a contract or the farmer says now wins."
 )
+CORRECTIONS_HEADER = "# Farmer corrections"
+CORRECTIONS_NOTE = (
+    "The farmer's corrections of earlier answers, oldest first, with the day and the question "
+    "each was about. They are the farmer's words, not a source."
+)
 NO_ANSWER = "Відповіді немає: {reason}."
 
 logger = logging.getLogger(__name__)
@@ -47,10 +58,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Memory:
-    """What a conversation of one farmer remembers with: the summarizer and the profile."""
+    """What a conversation of one farmer remembers with: the summary, profile and feedback."""
 
     summarizer: Summarizer
     profile: ProfileStore
+    feedback: FeedbackStore
     now: Callable[[], datetime] = field(default=lambda: datetime.now().astimezone())
 
 
@@ -67,7 +79,7 @@ def ask(
         question,
         trace_file,
         history=compacted.messages(),
-        context=context(_facts(memory)),
+        context=context(_facts(memory), _corrections(memory)),
         summary=summary,
     )
     return trace, _after(trace, compacted)
@@ -86,12 +98,57 @@ def confirm(
     return trace, _after(trace, dialogue)
 
 
-def context(facts: Sequence[Fact]) -> str | None:
-    """What goes after the system prompt: the profile, a fact a line; None without facts."""
+def record_feedback(
+    memory: Memory,
+    trace: Trace,
+    *,
+    rating: Rating | None = None,
+    correction: str | None = None,
+) -> Feedback:
+    """The farmer's rating or correction of the answer of `trace`, as written.
+
+    A request still waiting for the farmer's yes has no answer to rate: ValueError. So does
+    feedback with neither a rating nor a correction, or a correction over its length; the file
+    errors (sqlite3.Error, OSError) are raised as well, for the bot to tell the farmer.
+    """
+    if trace.stop_reason == StopReason.AWAITING_CONFIRMATION:
+        raise ValueError("no answer yet: the request waits for the farmer's yes")
+    return memory.feedback.add(
+        request_id=trace.request_id,
+        question=trace.question,
+        rating=rating,
+        correction=correction,
+        now=memory.now(),
+    )
+
+
+def context(facts: Sequence[Fact], corrections: Sequence[Feedback] = ()) -> str | None:
+    """What goes after the system prompt: the profile, then the corrections; None without both."""
+    blocks = [block for block in (_profile(facts), _corrected(corrections)) if block]
+    return "\n\n".join(blocks) or None
+
+
+def _profile(facts: Sequence[Fact]) -> str | None:
     if not facts:
         return None
     lines = (f"- {f.key.value}: {f.value} (записано {f.updated_at:%d.%m.%Y})" for f in facts)
     return "\n".join((PROFILE_HEADER, PROFILE_NOTE, *lines))
+
+
+def _corrected(corrections: Sequence[Feedback]) -> str | None:
+    lines = [
+        f"- {c.created_at:%d.%m.%Y}, на питання «{_quoted(c.question)}»: «{_quoted(c.correction)}»"
+        for c in corrections
+        if c.correction is not None
+    ]
+    if not lines:
+        return None
+    return "\n".join((CORRECTIONS_HEADER, CORRECTIONS_NOTE, *lines))
+
+
+def _quoted(text: str) -> str:
+    """The farmer's text for inside «»: a « or » of theirs cannot close the quote."""
+    return text.replace("«", '"').replace("»", '"')
 
 
 def _facts(memory: Memory) -> tuple[Fact, ...]:
@@ -99,6 +156,14 @@ def _facts(memory: Memory) -> tuple[Fact, ...]:
         return memory.profile.facts(now=memory.now())
     except (BrokenProfile, sqlite3.Error, OSError) as error:
         logger.error("profile not used: %s: %s", type(error).__name__, error)
+        return ()
+
+
+def _corrections(memory: Memory) -> tuple[Feedback, ...]:
+    try:
+        return memory.feedback.corrections(now=memory.now())
+    except (BrokenFeedback, sqlite3.Error, OSError) as error:
+        logger.error("corrections not used: %s: %s", type(error).__name__, error)
         return ()
 
 

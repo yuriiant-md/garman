@@ -17,7 +17,7 @@ from src.agents.memory import (
 from src.agents.model import MalformedReply
 from src.agents.profile import FactKey
 from src.extraction.prompts import load_prompt
-from tests.agent_fixtures import FakeModel, turn
+from tests.agent_fixtures import MEMORY, FakeModel, turn
 
 REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
 PRICES = (1.0, 5.0)  # USD per 1M tokens, input and output
@@ -32,6 +32,7 @@ def memory(cap: int = CAP, room: int = ROOM, keep_turns: int = 2) -> MemoryConfi
         summary_max_tokens=room,
         keep_turns=keep_turns,
         fact_ttl_days=TTL_DAYS,
+        feedback=MEMORY.feedback,
     )
 
 

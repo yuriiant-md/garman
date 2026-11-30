@@ -315,7 +315,7 @@ Tests talk to each server through an MCP client, in memory and once as a subproc
 
 ### The agent as an MCP client
 
-The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v3.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
+The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v4.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
 
 Tests: `tests/test_agent_mcp_tools.py`, both servers in memory with a scripted model, and once as subprocesses.
 
@@ -382,7 +382,7 @@ Tests: `tests/test_agent_confirm.py` (no yes → no write, no → no write, the 
 
 ### Memory
 
-The agent remembers in two ways; `src/agents/conversation.py` gives both to each request (`ask()`, then `confirm()` for the farmer's answer to a question about an action).
+The agent remembers in two ways and keeps the farmer's corrections; `src/agents/conversation.py` gives all three to each request (`ask()`, then `confirm()` for the farmer's answer to a question about an action).
 
 **Short-term: the dialogue of one conversation** (`src/agents/memory.py`).
 
@@ -400,9 +400,18 @@ The agent remembers in two ways; `src/agents/conversation.py` gives both to each
 - **How it is used:** before each question Python reads the profile and puts it after the system prompt as `# Farmer profile`, each fact with its date. `agent_v3` tells the model that a contract or what the farmer says now wins over it. A profile that cannot be read (a broken row, a locked file) is logged, and the question is answered without it.
 - **How stale data is deleted:** each key lives `memory.fact_ttl_days` from the day it was written: region and warehouse 730 days; crops, area and VAT 365; basis, port and note 180. A stale fact is deleted from the file on the next read, not only hidden, so the agent learns it anew. The farmer can also say «забудь…» (`forget_fact`, after a yes), and `ProfileStore.forget_all()` deletes every fact of one farmer, for the bot's command in stage 4.
 
+**The farmer's feedback: a rating and a correction** (`src/agents/feedback.py`, #29).
+
+- **What is stored:** for an answer, a rating (`good` / `bad`), a correction in the farmer's words («Я не платник ПДВ, рахуй без ПДВ»), or both, with the question it was about (one line, cut to 120 characters) and the day. A correction is one line of up to 300 characters, as a fact of the profile is.
+- **Where:** a table `feedback` in the same `data/memory/profile.sqlite`; rows are only added. The farmer is fixed when the store is made.
+- **When it is written:** by `record_feedback(memory, trace, rating=…, correction=…)`, which the bot calls when the farmer presses 👍/👎 or replies with a correction (stage 4). Only code writes here, never the model through a tool: a document with an injected instruction cannot plant a correction. Feedback on a request still waiting for the farmer's yes is refused: there is no answer yet.
+- **How it is used:** before each question Python reads the last `memory.feedback.max_corrections` (5) corrections of the last `ttl_days` (180) and puts them after the profile as `# Farmer corrections`, oldest first: «- 30.11.2026, на питання «Яка ціна в пропозиції?»: «Я не платник ПДВ, рахуй без ПДВ.»». A rating alone does not go to the model, since «bad» does not say what to do differently; ratings stay in the file for the report. Feedback that cannot be read is logged, and the question is answered without it.
+- **What the model does with it** (`agent_v4`, section `# Corrections`): a correction of how to answer (without VAT, shorter) holds for every later answer it fits. A correction of a fact (another clause, another number) is a reason to read the source again, not a source: if the contract or the calculator says otherwise, the agent cites it and tells the farmer it differs from the correction. A correction never lifts a rule: numbers still come only from the calculators.
+- **Before / after:** `test_a_correction_changes_the_next_answer_in_a_new_session` in `tests/test_agent_conversation.py`. In session 1 the farmer asks «Яка ціна в пропозиції?» and gets «1 200 грн/т з ПДВ.»; they rate it `bad` with the correction «Я не платник ПДВ, рахуй без ПДВ.». In session 2, a new agent and an empty dialogue, the same question gets «1 000 грн/т без ПДВ.»: the correction reached the model from the file. The model in this test is scripted, so it shows the path of the correction, not a model's judgement; the task with a live model is in the task set (#30).
+
 In the task set each task has a profile of its own in its outbox folder, so no task starts with a fact another one left.
 
-Tests: `tests/test_agent_memory.py` (over the cap → a summary, the last turns kept word for word, room left for the summary, a long summary cut at a sentence, a summarized dialogue always within the cap, the earlier summary folded in, a failed summary keeps the dialogue), `tests/test_agent_conversation.py` (a fact from session 1 used in session 2, nothing after a no, a fact forgotten in session 2 is gone in session 3, a stale fact is not in the context, a broken profile does not stop the answer), `tests/test_agent_profile.py`, `tests/test_profile_tool.py`.
+Tests: `tests/test_agent_memory.py` (over the cap → a summary, the last turns kept word for word, room left for the summary, a long summary cut at a sentence, a summarized dialogue always within the cap, the earlier summary folded in, a failed summary keeps the dialogue), `tests/test_agent_conversation.py` (a fact from session 1 used in session 2, nothing after a no, a fact forgotten in session 2 is gone in session 3, a stale fact is not in the context, a broken profile does not stop the answer, a correction changes the next answer, a rating alone does not reach the model, broken feedback does not stop the answer), `tests/test_agent_profile.py`, `tests/test_profile_tool.py`, `tests/test_agent_feedback.py` (one line, the length limits, the last corrections oldest first, a stale one not sent but kept, another farmer's not read).
 
 ### A contract that gives orders, and a clause set anew
 
@@ -529,7 +538,8 @@ prompts/
   judge_correct_v1.md, judge_faithful_v1.md, judge_faithful_v2.md  the prompts of the stage 2 judge; faithful v2 is in configs/judge.yaml
   agent_v1.md              the stage 3 agent's first system prompt (the run of 22.11)
   agent_v2.md              the agent's prompt of the run of 25.11: when to search, dated citations
-  agent_v3.md              the stage 3 agent's system prompt: v2 + the memory; the MCP servers' instructions are added to it
+  agent_v3.md              the agent's prompt of the run of 26.11: v2 + the memory
+  agent_v4.md              the stage 3 agent's system prompt: v3 + the farmer's corrections; the MCP servers' instructions are added to it
   summary_v1.md            the summary of the oldest turns of a dialogue over its cap
   CHANGELOG.md             what changed between versions and why
 tools/                     stage 3 tool descriptions the model reads: <name>.yaml with a version + CHANGELOG.md

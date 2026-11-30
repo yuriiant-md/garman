@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from anthropic.types import MessageParam, ToolParam
 from pydantic import JsonValue
 
-from src.agents.limits import MemoryConfig
+from src.agents.limits import FeedbackConfig, MemoryConfig
 from src.agents.model import ModelTurn, ToolRequest
 from src.agents.profile import FactKey
 
@@ -15,6 +15,7 @@ MEMORY = MemoryConfig(
     summary_max_tokens=400,
     keep_turns=2,
     fact_ttl_days={key: 365 for key in FactKey},
+    feedback=FeedbackConfig(ttl_days=180, max_corrections=5),
 )
 
 

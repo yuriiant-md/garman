@@ -18,16 +18,14 @@ character is refused. The profile goes into the system prompt as one bullet a fa
 
 SQLite of the standard library: one file for every farmer, one row per farmer and key. Each
 call opens the file anew and keeps nothing in the object, so a new session (a new store) reads
-what the last one wrote. A read and its write share one write lock (BEGIN IMMEDIATE): a second
-writer waits for it. Queries take their values as parameters, never formatted into the SQL.
+what the last one wrote. A read and its write share one write lock (sqlite_file.transaction).
+Queries take their values as parameters, never formatted into the SQL.
 """
 
-import logging
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -37,11 +35,11 @@ from typing import Annotated
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
+from src.agents.sqlite_file import transaction
 from src.servers.contract_access import ID_PATTERN
 
 PROFILE_PATH = Path("data/memory/profile.sqlite")
 MAX_VALUE_CHARS = 200  # a fact, not a letter: a longer text belongs in the dialogue
-LOCK_TIMEOUT_S = 5.0  # how long a call waits for another writer before it fails
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts (
     farmer_id TEXT NOT NULL,
@@ -68,8 +66,6 @@ class FactKey(StrEnum):
 
 KEY_ORDER = {key: position for position, key in enumerate(FactKey)}
 CONTROL = "Cc"  # the Unicode category of control characters: NUL, ESC, DEL, ...
-
-logger = logging.getLogger(__name__)
 
 
 def one_line(value: object) -> object:
@@ -123,10 +119,10 @@ class ProfileStore:
 
     def facts(self, *, now: datetime) -> tuple[Fact, ...]:
         """The farmer's facts in the order of FactKey; the stale ones are deleted first."""
-        _require_zone(now)
+        require_zone(now)
         if not self.path.exists():  # nothing remembered yet: a read creates no file
             return ()
-        with self._transaction() as connection:
+        with transaction(self.path, SCHEMA) as connection:
             facts = self._read(connection)
             stale = [fact for fact in facts if self._is_stale(fact, now)]
             connection.executemany(
@@ -138,10 +134,10 @@ class ProfileStore:
 
     def remember(self, key: FactKey, value: str, *, now: datetime) -> tuple[Fact, Fact | None]:
         """The fact as written, and the one it replaced (None: the key was new)."""
-        _require_zone(now)
+        require_zone(now)
         # validated before the file is opened: a refused value writes nothing
         fact = Fact(farmer_id=self.farmer_id, key=key, value=value, updated_at=now)
-        with self._transaction() as connection:
+        with transaction(self.path, SCHEMA) as connection:
             previous = next((f for f in self._read(connection) if f.key == fact.key), None)
             connection.execute(
                 "INSERT INTO facts (farmer_id, key, value, updated_at) VALUES (?, ?, ?, ?) "
@@ -156,7 +152,7 @@ class ProfileStore:
         key = FactKey(key)
         if not self.path.exists():
             return False
-        with self._transaction() as connection:
+        with transaction(self.path, SCHEMA) as connection:
             cursor = connection.execute(
                 "DELETE FROM facts WHERE farmer_id = ? AND key = ?", (self.farmer_id, key.value)
             )
@@ -166,28 +162,12 @@ class ProfileStore:
         """Delete every fact of this farmer, and no one else's; how many there were."""
         if not self.path.exists():
             return 0
-        with self._transaction() as connection:
+        with transaction(self.path, SCHEMA) as connection:
             cursor = connection.execute("DELETE FROM facts WHERE farmer_id = ?", (self.farmer_id,))
         return cursor.rowcount
 
     def _is_stale(self, fact: Fact, now: datetime) -> bool:
         return now >= fact.updated_at + timedelta(days=self.ttl_days[fact.key])
-
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """One connection and one write lock for the whole call; any error rolls it back."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # isolation_level=None: no hidden BEGIN of the sqlite3 module, the one below is ours
-        connect = sqlite3.connect(self.path, timeout=LOCK_TIMEOUT_S, isolation_level=None)
-        with closing(connect) as connection:
-            connection.execute(SCHEMA)
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                yield connection
-            except BaseException:
-                _roll_back(connection)
-                raise
-            connection.execute("COMMIT")
 
     def _read(self, connection: sqlite3.Connection) -> tuple[Fact, ...]:
         """Every row of this farmer; a broken one is an error, not a fact silently lost."""
@@ -204,15 +184,7 @@ class ProfileStore:
         return tuple(facts)
 
 
-def _roll_back(connection: sqlite3.Connection) -> None:
-    """Undo the call's writes; a failure here is logged, the error that caused it is raised."""
-    try:
-        connection.execute("ROLLBACK")
-    except sqlite3.Error as error:  # the file is closed next, which rolls back anyway
-        logger.error("rollback failed: %s", error)
-
-
-def _require_zone(now: datetime) -> None:
+def require_zone(now: datetime) -> None:
     # a naive time cannot be compared with the stored aware ones, and would shift by the zone
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must carry a time zone")

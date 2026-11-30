@@ -43,6 +43,9 @@ memory:
     basis: 180
     preferred_port: 180
     note: 180
+  feedback:
+    ttl_days: 180
+    max_corrections: 5
 """
 
 
@@ -78,6 +81,7 @@ def test_the_config_names_the_memory_and_a_ttl_of_every_fact(tmp_path: Path) -> 
     )
     assert memory.fact_ttl_days[FactKey.BASIS] == 180
     assert set(memory.fact_ttl_days) == set(FactKey)
+    assert (memory.feedback.ttl_days, memory.feedback.max_corrections) == (180, 5)
 
 
 def test_the_repository_config_loads_and_names_a_section_of_models_yaml() -> None:
@@ -101,8 +105,11 @@ def test_the_repository_config_loads_and_names_a_section_of_models_yaml() -> Non
         VALID.replace("summary_max_tokens: 400", "summary_max_tokens: 2000"),
         VALID.replace("    basis: 180", "    basis: 0"),  # a fact lives at least a day
         VALID.replace("    note: 180\n", ""),  # every key of the profile needs its ttl
-        VALID + "    favourite_colour: 30\n",  # a key the profile does not have
+        VALID.replace("    note: 180\n", "    note: 180\n    favourite_colour: 30\n"),  # not a key
         VALID.split("memory:")[0],  # the memory section is required
+        VALID.replace("    ttl_days: 180", "    ttl_days: 0"),  # a correction lives a day at least
+        VALID.replace("    max_corrections: 5", "    max_corrections: 0"),
+        VALID.split("  feedback:")[0],  # the feedback section is required
     ],
 )
 def test_a_broken_config_is_an_error_that_names_the_file(tmp_path: Path, broken: str) -> None:

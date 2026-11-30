@@ -7,7 +7,8 @@ limits:
   max_steps: 8            # model calls per request; a farmer's question needs 2-4
   max_tokens: 70000       # input + output summed over every call: the tokens paid for
   # Each call starts with ≈ 9.6K tokens of prompt and tool specs (agent_v3 and the profile
-  # tools added ≈ 2K to the 7.6K of 25.11), so an honest request of 5 calls takes ≈ 55-60K;
+  # tools added ≈ 2K to the 7.6K of 25.11; agent_v4 ≈ 250 more, plus the farmer's corrections
+  # when there are any, see memory.feedback), so an honest request of 5 calls takes ≈ 55-60K;
   # 50K stopped t04 on 26.11. On Haiku 5.5 (0.1 / 0.5 USD per 1M) 70K tokens cost ≈ 0.007 USD,
   # so max_tokens stops first. max_cost_usd guards a dearer model: on gpt-4o the same tokens
   # would cost ≈ 0.18 USD.
@@ -36,6 +37,13 @@ memory:
     basis: 180
     preferred_port: 180
     note: 180
+  # The farmer's corrections of earlier answers (src/agents/feedback.py) go after the system
+  # prompt of every request: the last max_corrections of the last ttl_days. A line with its
+  # question and date is ≈ 60 tokens as farmers write them (≈ 120 characters), ≈ 230 at the
+  # length limits, so 5 add 300-1150 tokens to each call. Older ones stay in the file.
+  feedback:
+    ttl_days: 180
+    max_corrections: 5
 # A tool without a side effect is tried again on a timeout, 429, 5xx or a lost connection
 # (src/agents/faults.py); a tool with one never is. The pauses (0.5 + 1 s) must fit in
 # tool_timeout_s, or the turn would abandon the call mid-retry.

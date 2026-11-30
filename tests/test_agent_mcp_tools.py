@@ -525,7 +525,7 @@ def test_the_agent_prompt_has_a_version_and_the_rule_for_a_refused_contract(vers
     assert "403" in prompt.text
 
 
-@pytest.mark.parametrize("version", ["v2", "v3"])
+@pytest.mark.parametrize("version", ["v2", "v3", "v4"])
 def test_the_agent_prompt_says_when_to_search_how_to_cite_and_not_to_round(version: str) -> None:
     text = load_prompt(PROMPTS / f"agent_{version}.md").text
 
@@ -541,6 +541,15 @@ def test_the_agent_prompt_v3_keeps_every_rule_of_v2_and_adds_the_memory() -> Non
     assert v3.startswith(v2.rstrip())  # v3 = v2 + a section: no rule of v2 changed
     for must in ("# Farmer profile", "remember_fact", "forget_fact", "search for it again"):
         assert must in v3
+
+
+def test_the_agent_prompt_v4_keeps_every_rule_of_v3_and_adds_the_corrections() -> None:
+    v3 = load_prompt(PROMPTS / "agent_v3.md").text
+    v4 = load_prompt(PROMPTS / "agent_v4.md").text
+
+    assert v4.startswith(v3.rstrip())  # v4 = v3 + a section: no rule of v3 changed
+    for must in ("# Farmer corrections", "Read it again", "cite the clause"):
+        assert must in v4
 
 
 # --- a server that lists its tools in pages

@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 from datetime import date
 from enum import StrEnum
 
@@ -219,6 +220,11 @@ class QualityIndicator(BaseModel):
             raise ValueError("a percent value must be at most 100")
         return self
 
+    def label(self) -> str:
+        """ "smut (max)", or the written name of an "other" one: "Ріжки (max)"."""
+        name = self.raw_name if self.name == IndicatorName.OTHER and self.raw_name else self.name
+        return f"{name} ({self.limit})"
+
     def key(self) -> tuple[object, ...]:
         """One limit per indicator; "other" indicators differ by their written names."""
         if self.name != IndicatorName.OTHER or not self.raw_name:  # "other" always has raw_name
@@ -246,9 +252,20 @@ class GradeTerms(BaseModel):
 
     @model_validator(mode="after")
     def unique_indicators(self) -> "GradeTerms":
-        keys = [indicator.key() for indicator in self.indicators or ()]
-        if len(keys) != len(set(keys)):
-            raise ValueError("each indicator limit must appear once per grade")
+        """One limit per indicator. The message goes back to the model in the fix, so it names
+        the indicator and the way out: smut found twice is often a second kind of it, "other"."""
+        indicators = self.indicators or ()
+        counts = Counter(indicator.key() for indicator in indicators)
+        first = {indicator.key(): indicator for indicator in reversed(indicators)}
+        repeated = [first[key].label() for key, count in counts.items() if count > 1]
+        if repeated:
+            where = f"grade {self.grade}" if self.grade else "the grade"
+            verb = "appears" if len(repeated) == 1 else "appear"
+            raise ValueError(
+                f"{', '.join(repeated)} {verb} more than once in {where}: keep one limit per "
+                'indicator; a second indicator the list has no name for is "other" with '
+                "raw_name as written"
+            )
         return self
 
 

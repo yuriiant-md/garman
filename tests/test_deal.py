@@ -230,6 +230,40 @@ def test_deal_rejects_invalid_grades(data: dict[str, object]) -> None:
         Deal.model_validate(data)
 
 
+def test_a_repeated_indicator_is_named_with_its_grade_and_the_way_out() -> None:
+    """The message goes back to the model in the fix: it must say what to change."""
+    smut = {"name": "smut", "limit": "max", "value": 0.1, "unit": "pct"}
+    grade = {"grade": "3", "indicators": [smut, {**smut, "value": 0}, GLUTEN]}
+
+    with pytest.raises(ValidationError) as refused:
+        Deal.model_validate({"grades": [grade]})
+
+    message = str(refused.value)
+    assert "smut (max) appears more than once in grade 3" in message
+    assert '"other" with raw_name' in message
+
+
+def test_several_repeated_indicators_of_a_grade_with_no_class_are_named_together() -> None:
+    smut = {"name": "smut", "limit": "max", "value": 0.1, "unit": "pct"}
+    fusarium = {"name": "fusarium", "limit": "max", "value": 1, "unit": "pct"}
+
+    with pytest.raises(
+        ValidationError, match=r"smut \(max\), fusarium \(max\) appear more than once in the grade"
+    ):
+        Deal.model_validate(
+            _one_grade(smut, fusarium, {**smut, "value": 0}, {**fusarium, "value": 2})
+        )
+
+
+def test_a_repeated_other_indicator_is_named_as_written() -> None:
+    ergot = {"name": "other", "raw_name": "Ріжки", "limit": "max", "value": 0.05, "unit": "pct"}
+
+    with pytest.raises(
+        ValidationError, match="Ріжки \\(max\\) appears more than once in the grade"
+    ):
+        Deal.model_validate(_one_grade(ergot, {**ergot, "raw_name": "ріжки"}))
+
+
 @pytest.mark.parametrize("enum_type", [IndicatorName, IndicatorUnit])
 def test_indicator_enums_accept_other(enum_type: type[StrEnum]) -> None:
     assert enum_type("other").value == "other"

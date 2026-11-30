@@ -24,7 +24,9 @@ from src.extraction.sampling import DEFAULT_SAMPLING
 
 ROOT = Path(__file__).resolve().parent
 MODELS = run.MODELS  # the sections of configs/models.yaml: the main model first, then the others
-PROMPTS = (ROOT / "prompts" / "extract_v1.md", ROOT / "prompts" / "extract_v2.md")
+# v1 ran in the 1.3 matrix of 26.10 (results/stage1_3/2026-10-26T16-10-58/, the REPORT's); from
+# 30.11 the launch compares v2 with v3, both under the escaped document wrapper (#3)
+PROMPTS = (ROOT / "prompts" / "extract_v2.md", ROOT / "prompts" / "extract_v3.md")
 SAMPLINGS = ("precise", "varied")  # for models that accept them; the others run DEFAULT_SAMPLING
 RESULTS_DIR = ROOT / "results" / "stage1_3"
 SMOKE_DIR = ROOT / "results" / "smoke"  # quick checks; kept apart so `make metrics` ignores them

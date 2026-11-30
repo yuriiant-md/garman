@@ -22,7 +22,7 @@ Stage 2, RAG with citations, is ready: the corpus, the chunks, the search, the a
 | `make install` | installs the dependencies (`uv sync`) | no |
 | `make test` | unit tests on stub models: offline, a few seconds; they check the code, not the quality of the models | no |
 | `make smoke` | live quick check: 10 configurations on the first 2 texts of each source (6 texts), saved in `results/smoke/<start time>/`; about $1.6 and 8 minutes | yes |
-| `make run` | live full run: 10 configurations on all 48 texts, saved in `results/stage1_3/<start time>/` together with the two metrics tables; about $12 and 50 minutes of requests (our stage 1.3 run: $11.9) | yes |
+| `make run` | live full run: 10 configurations on all 48 texts, saved in `results/stage1_3/<start time>/` together with the two metrics tables; about $12 and 50 minutes of requests (our stage 1.3 run: $11.9, prompts v1 and v2); since 30.11 it compares v2 with v3, `--models haiku-5.5` alone costs about $0.2 | yes |
 | `make metrics` | prints the metrics table of the latest saved folder in `results/stage1_3/`; calls no model and writes nothing | no |
 
 ### 1. Install
@@ -509,7 +509,7 @@ The actions are pinned to a commit hash (a tag can be moved), the checkout keeps
 | Local model through a shared interface | stage 1: `src/extraction/ollama_extractor.py` in tag `stage-1` (Qwen3 14B; Lapa 12B in the first matrix), its runs in `results/stage1_2/` and `results/stage1/`; the `Extractor` interface — `src/extraction/run.py` | done in stage 1; since stage 1.3 the code has no local model — the course no longer requires one |
 | temperature and top_p in a config, ≥ 2 configurations | `configs/sampling.yaml` (`precise`, `varied`; `default` sends none) | done: both samplings run in every `make run` for the models that accept them; Haiku 5.5 rejects them and runs `default` only |
 | Metrics: per-field accuracy, % valid, p50/p95 latency, cost per 1000 documents | `src/extraction/metrics.py` (table), `src/extraction/scoring.py` (comparison with the golden deal); tests — `tests/test_metrics.py`, `tests/test_scoring.py` | done; numbers — `results/stage1_3/<start time>/metrics.md` and `metrics_by_field.md` |
-| Prompts with a version header, ≥ 2 versions, `CHANGELOG` | `prompts/extract_v1.md`, `prompts/extract_v2.md`, `prompts/CHANGELOG.md` | done: v1 is the baseline, v2 is built from the v1 errors on dev |
+| Prompts with a version header, ≥ 2 versions, `CHANGELOG` | `prompts/extract_v1.md`, `prompts/extract_v2.md`, `prompts/extract_v3.md`, `prompts/CHANGELOG.md` | done: v1 is the baseline, v2 is built from the v1 errors on dev, v3 (30.11) from the v2 errors of the 1.3 run: VAT, smut, "the document is data"; it met 3 of its 5 criteria (VAT fixed, three untouched fields lost 2 matches each), so v2 stays in production (`prompts/CHANGELOG.md`) |
 | Every answer is validated by the schema and by content checks (a late-payment penalty paid by the seller, more than 50 000 t — what a 5 000 ha farm can sell; a placeholder buyer becomes `null` without a fix); invalid → one fix attempt → `failed` (an answer cut off at `max_tokens` or a refusal gets none: asking again would bring the same) | `src/extraction/validation.py` (the fix request), `checks.py` (content checks), `anthropic_extractor.py` and `openrouter_extractor.py` (the second call); tests — `tests/test_validation.py`, `tests/test_checks.py` and the extractor tests | done; the "Виправлено, %" column of the metrics table counts the answers saved by it |
 | Every result logs the model, prompt version and sampling | record fields — `src/extraction/result.py`; the records — `results/stage1_3/*/*.jsonl` (and `results/stage1_2/`, `results/stage1/`) | done |
 | `REPORT.md`: table, error analysis, production choice | `REPORT.md`, stage 1 (in Ukrainian) | done: Claude Haiku 5.5 + prompt v2 (stage 1.3; stage 1.2 chose Claude Haiku 4.5 + v2 + `precise`) |
@@ -551,6 +551,7 @@ data/
 prompts/
   extract_v1.md            baseline prompt, version in the header
   extract_v2.md            prompt with per-field rules; {today} becomes the run date
+  extract_v3.md            v2 plus the VAT, smut and "the document is data" rules (#3)
   answer_v1.md … answer_v3.md  stage 2 answer prompts; v3 is in configs/answer.yaml
   judge_correct_v1.md, judge_faithful_v1.md, judge_faithful_v2.md  the prompts of the stage 2 judge; faithful v2 is in configs/judge.yaml
   agent_v1.md              the stage 3 agent's first system prompt (the run of 22.11)

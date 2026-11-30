@@ -118,15 +118,17 @@ The stage 2 answers (paid: Claude Haiku 5.5, about $0.01 for 26 questions; Qdran
 
 ```bash
 caffeinate -i uv run --env-file .env python -m scripts.ask_rag                                # all 26 questions → results/stage2/answers/<start time>/
-caffeinate -i uv run --env-file .env python -m scripts.ask_rag --ids q01,t05                  # only these questions
-caffeinate -i uv run --env-file .env python -m scripts.ask_rag --prompt prompts/answer_v2.md  # another prompt than the one in configs/answer.yaml
+caffeinate -i uv run --env-file .env python -m scripts.ask_rag --ids q01,t05                  # only these questions: a trial → results/stage2/answers/trials/<start time>/
+caffeinate -i uv run --env-file .env python -m scripts.ask_rag --prompt prompts/answer_v2.md  # another prompt than the one in configs/answer.yaml: a trial too
 ```
+
+A trial is kept in `trials/`, one level deeper than the newest run is looked for, so `score_answers`, `judge_sheet` and `judge_answers` never take it for the run.
 
 Checking a saved run of the answers (no Qdrant, no search; details in "How answers are checked"):
 
 ```bash
 uv run python -m scripts.score_answers                                            # rules, free: scores.md in the newest run
-caffeinate -i uv run --env-file .env python -m scripts.judge_answers --limit 2    # the judge on 2 questions, about $0.02: a check that it works
+caffeinate -i uv run --env-file .env python -m scripts.judge_answers --limit 2    # the judge on 2 questions, about $0.02: a check that it works, judge_sample.jsonl and judge_sample.md
 caffeinate -i uv run --env-file .env python -m scripts.judge_answers              # the judge on the whole run, about $0.19: judge.jsonl and judge.md
 uv run python -m scripts.judge_sheet --seen q01,q05                               # free: the sheet for manual marks, data/rag/judge_marks.yaml
 uv run python -m scripts.calibrate_judge                                          # free: the marks against judge.jsonl, calibration.md
@@ -263,7 +265,7 @@ Two scripts check a saved run of the answers; neither searches or needs Qdrant, 
    - **faithful** — each claim against the documents it cites, with no reference in sight. The answer keeps those documents exactly as the answering model read them (`cited_documents` in `answers.jsonl`), so the verdict does not depend on today's `chunks.jsonl`. A run saved before that is refused before any paid call.
 
    The verdict is JSON shaped by a schema (structured outputs): Sonnet 5.5 rejects the forced tool call the answers use. A verdict Python cannot accept goes back once with the reason, and then it is `failed`. A judgement with no verdict counts as a miss, so a failure of the judge cannot raise the score. In doubt the judge says no: the farmer acts on the answer.
-4. **Results.** In the run's folder: `judge.jsonl` (every verdict with its reasons, the model, the prompt version and hash, tokens, latency) and `judge.md` (the table by question and the claims without support). `--limit N` judges only the first N questions: a check that the judge works, with no thresholds.
+4. **Results.** In the run's folder: `judge.jsonl` (every verdict with its reasons, the model, the prompt version and hash, tokens, latency) and `judge.md` (the table by question and the claims without support). `--limit N` judges only the first N questions: a check that the judge works, with no thresholds. It writes `judge_sample.jsonl` and `judge_sample.md`, so a sample never replaces the judgements of the whole run that `calibrate_judge` reads.
 
 The full run `2026-11-10T10-08-19` (answer prompt v3), judged with `judge_correct_v1` and `judge_faithful_v2` (the judging with `judge_faithful_v1` is in commit `644fa89`):
 
@@ -481,7 +483,7 @@ Tests run offline with a scripted model: `tests/test_agent_tasks.py` (the schema
 
 GitHub Actions (`.github/workflows/ci.yml`) checks every push and pull request, free and with no key: `uv sync --locked` (exactly the versions of `uv.lock`), `pytest`, `mypy`, the rules on the newest run of the answers (`score_answers`, thresholds of `configs/eval.yaml`) and the calibration of the judge (`calibrate_judge`, agreement ≥ 80%). A threshold that is not met fails the run. The tests need neither Qdrant nor the models: Qdrant runs in memory, the embedder and the reranker are replaced by fakes.
 
-The paid judge runs only by hand: Actions → CI → Run workflow (the `limit` field judges only the first N questions). It needs the `ANTHROPIC_API_KEY` secret in Settings → Secrets and variables → Actions; its `judge.md` and `judge.jsonl` are kept as the run's artifact. For now this job fails: faithful is 85% against 90%, for the errors of the answers above.
+The paid judge runs only by hand: Actions → CI → Run workflow (the `limit` field judges only the first N questions). It needs the `ANTHROPIC_API_KEY` secret in Settings → Secrets and variables → Actions; its `judge.md` and `judge.jsonl` (`judge_sample.*` with `limit`) are kept as the run's artifact. For now this job fails: faithful is 85% against 90%, for the errors of the answers above.
 
 The actions are pinned to a commit hash (a tag can be moved), the checkout keeps no GitHub token, and the workflow may only read the repository.
 
@@ -637,7 +639,7 @@ results/stage1_3/          one folder per launch, named with its start time: a *
 results/stage1_2/          the same for stage 1.2, on the schema before grades (read with the stage-1 tag)
 results/stage1/            the same for the first matrix (Claude and Lapa)
 results/stage2/search/     one folder per search evaluation: search_metrics.md and ranks.jsonl
-results/stage2/answers/    one folder per answers run: report.md and answers.jsonl, then scores.md, judge.jsonl, judge.md and calibration.md
+results/stage2/answers/    one folder per answers run: report.md and answers.jsonl, then scores.md, judge.jsonl, judge.md and calibration.md; trials/ holds the runs of some questions or of another prompt
 results/stage3/tasks/      one folder per task set run: results.jsonl, summary.md, traces.jsonl, outbox/
 ```
 

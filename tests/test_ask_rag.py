@@ -9,16 +9,19 @@ import yaml
 from scripts.ask_rag import (
     ANSWERS_NAME,
     REPORT_NAME,
+    TRIALS_DIR,
     AnswerRecord,
     main,
     parse_args,
     prompt_path,
     render_report,
+    run_folder_root,
     run_questions,
     select_questions,
     unknown_contracts,
     write_run,
 )
+from scripts.score_answers import latest_run
 from src.rag.answer import NOT_IN_DOCUMENTS_TEXT, AnswerStatus
 from src.rag.answer_config import ANSWER_CONFIG_PATH
 from src.rag.answer_eval import summarize
@@ -117,6 +120,36 @@ def test_the_prompt_of_the_config_is_used_unless_another_is_named() -> None:
     assert prompt_path(parse_args([]), Path("prompts/answer_v1.md")) == Path("prompts/answer_v1.md")
     named = parse_args(["--prompt", "prompts/answer_v2.md"])
     assert prompt_path(named, Path("prompts/answer_v1.md")) == Path("prompts/answer_v2.md")
+
+
+CONFIG_PROMPT = Path("prompts/answer_v1.md")
+
+
+@pytest.mark.parametrize(
+    "argv", [[], ["--prompt", "prompts/answer_v1.md"], ["--prompt", "./prompts/answer_v1.md"]]
+)
+def test_all_questions_with_the_config_prompt_make_a_full_run(
+    argv: list[str], tmp_path: Path
+) -> None:
+    args = parse_args([*argv, "--results-dir", str(tmp_path)])
+
+    assert run_folder_root(args, CONFIG_PROMPT) == tmp_path
+
+
+@pytest.mark.parametrize(
+    "argv", [["--ids", "q01"], ["--prompt", "prompts/answer_v2.md"], ["--ids", "q01,t05"]]
+)
+def test_some_questions_or_another_prompt_make_a_trial_run(argv: list[str], tmp_path: Path) -> None:
+    args = parse_args([*argv, "--results-dir", str(tmp_path)])
+
+    assert run_folder_root(args, CONFIG_PROMPT) == tmp_path / TRIALS_DIR
+
+
+def test_the_newest_run_scored_and_judged_is_never_a_trial(tmp_path: Path) -> None:
+    full = write_run(tmp_path, STARTED, "звіт", records())
+    write_run(tmp_path / TRIALS_DIR, datetime(2026, 11, 8, 9, 0, 0), "проба", records()[:1])
+
+    assert latest_run(tmp_path) == full
 
 
 def test_without_an_api_key_it_stops_before_loading_anything(

@@ -22,6 +22,8 @@ docs/
 
 # Unfinished runs; finished results/stage1/*.jsonl are committed so the metrics can be checked
 results/**/*.partial
+# The judge on a sample (judge_answers --limit): a check that it works, never committed
+results/**/judge_sample.*
 
 # Quick checks (make smoke): throwaway, never committed
 results/smoke/

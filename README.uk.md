@@ -118,15 +118,17 @@ caffeinate -i uv run python -m scripts.eval_search  # 111 пошуків, бли
 
 ```bash
 caffeinate -i uv run --env-file .env python -m scripts.ask_rag                                # усі 26 питань → results/stage2/answers/<час початку>/
-caffeinate -i uv run --env-file .env python -m scripts.ask_rag --ids q01,t05                  # лише ці питання
-caffeinate -i uv run --env-file .env python -m scripts.ask_rag --prompt prompts/answer_v2.md  # інший промпт, ніж у configs/answer.yaml
+caffeinate -i uv run --env-file .env python -m scripts.ask_rag --ids q01,t05                  # лише ці питання: пробний прогін → results/stage2/answers/trials/<час початку>/
+caffeinate -i uv run --env-file .env python -m scripts.ask_rag --prompt prompts/answer_v2.md  # інший промпт, ніж у configs/answer.yaml: теж пробний
 ```
+
+Пробний прогін лежить у `trials/`, на рівень глибше, ніж шукають найновіший прогін, тож `score_answers`, `judge_sheet` і `judge_answers` ніколи не візьмуть його за прогін.
 
 Перевірка збереженого прогону відповідей (без Qdrant і пошуку; докладно — у «Як перевіряються відповіді»):
 
 ```bash
 uv run python -m scripts.score_answers                                            # правила, безкоштовно: scores.md у найновішому прогоні
-caffeinate -i uv run --env-file .env python -m scripts.judge_answers --limit 2    # суддя на 2 питаннях, близько $0,02: перевірка, що він працює
+caffeinate -i uv run --env-file .env python -m scripts.judge_answers --limit 2    # суддя на 2 питаннях, близько $0,02: перевірка, що він працює, judge_sample.jsonl і judge_sample.md
 caffeinate -i uv run --env-file .env python -m scripts.judge_answers              # суддя на всьому прогоні, близько $0,19: judge.jsonl і judge.md
 uv run python -m scripts.judge_sheet --seen q01,q05                               # безкоштовно: аркуш для ручних оцінок, data/rag/judge_marks.yaml
 uv run python -m scripts.calibrate_judge                                          # безкоштовно: оцінки проти judge.jsonl, calibration.md
@@ -263,7 +265,7 @@ uv run python -m scripts.calibrate_judge                                        
    - **faithful** — кожне твердження проти документів, які воно цитує, без еталона. Відповідь зберігає ці документи точно такими, якими їх прочитала модель (`cited_documents` в `answers.jsonl`), тож вердикт не залежить від сьогоднішнього `chunks.jsonl`. Прогін, збережений до цього, відхиляється ще до першого платного виклику.
 
    Вердикт — JSON за схемою (structured outputs): Sonnet 5.5 відхиляє обов'язковий виклик інструмента, яким користуються відповіді. Вердикт, якого Python не приймає, один раз повертається з причиною, а потім стає `failed`. Оцінка без вердикту рахується як промах, тож збій судді не може підняти результат. У сумнівному випадку суддя каже «ні»: фермер діє за цією відповіддю.
-4. **Результати.** У папці прогону: `judge.jsonl` (кожен вердикт із поясненнями, модель, версія й хеш промпту, токени, latency) і `judge.md` (таблиця по питаннях і твердження без опори). `--limit N` оцінює лише перші N питань: перевірка, що суддя працює, без порогів.
+4. **Результати.** У папці прогону: `judge.jsonl` (кожен вердикт із поясненнями, модель, версія й хеш промпту, токени, latency) і `judge.md` (таблиця по питаннях і твердження без опори). `--limit N` оцінює лише перші N питань: перевірка, що суддя працює, без порогів. Вона пише `judge_sample.jsonl` і `judge_sample.md`, тож вибірка ніколи не замінює оцінок усього прогону, які читає `calibrate_judge`.
 
 Повний прогін `2026-11-10T10-08-19` (промпт відповідей v3), оцінений `judge_correct_v1` і `judge_faithful_v2` (оцінка з `judge_faithful_v1` — у коміті `644fa89`):
 
@@ -481,7 +483,7 @@ make agent IDS=t01_contracts,t12_other_farmers_contract   # кілька
 
 GitHub Actions (`.github/workflows/ci.yml`) перевіряє кожен push і pull request, безкоштовно й без ключа: `uv sync --locked` (точно версії з `uv.lock`), `pytest`, `mypy`, правила на найновішому прогоні відповідей (`score_answers`, пороги з `configs/eval.yaml`) і калібрування судді (`calibrate_judge`, згода ≥ 80%). Непройдений поріг валить запуск. Тестам не потрібні ні Qdrant, ні моделі: Qdrant працює в пам'яті, embedder і reranker замінені підробками.
 
-Платний суддя запускається лише вручну: Actions → CI → Run workflow (поле `limit` оцінює лише перші N питань). Йому потрібен секрет `ANTHROPIC_API_KEY` у Settings → Secrets and variables → Actions; його `judge.md` і `judge.jsonl` зберігаються як артефакт запуску. Поки що цей job падає: faithful 85% проти 90% через помилки відповідей, описані вище.
+Платний суддя запускається лише вручну: Actions → CI → Run workflow (поле `limit` оцінює лише перші N питань). Йому потрібен секрет `ANTHROPIC_API_KEY` у Settings → Secrets and variables → Actions; його `judge.md` і `judge.jsonl` (з `limit` — `judge_sample.*`) зберігаються як артефакт запуску. Поки що цей job падає: faithful 85% проти 90% через помилки відповідей, описані вище.
 
 Дії закріплені за хешем коміту (тег можна пересунути), checkout не зберігає токен GitHub, а workflow може лише читати репозиторій.
 
@@ -637,7 +639,7 @@ results/stage1_3/          по одній папці на запуск з на�
 results/stage1_2/          те саме для етапу 1.2, на схемі до класів (читати з тегом stage-1)
 results/stage1/            те саме для першої матриці (Claude і Lapa)
 results/stage2/search/     по одній папці на оцінку пошуку: search_metrics.md і ranks.jsonl
-results/stage2/answers/    одна тека на прогін відповідей: report.md і answers.jsonl, потім scores.md, judge.jsonl, judge.md і calibration.md
+results/stage2/answers/    одна тека на прогін відповідей: report.md і answers.jsonl, потім scores.md, judge.jsonl, judge.md і calibration.md; у trials/ — прогони окремих питань чи іншого промпту
 results/stage3/tasks/      одна тека на прогін набору задач: results.jsonl, summary.md, traces.jsonl, outbox/
 ```
 

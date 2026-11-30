@@ -7,6 +7,8 @@ from scripts.ask_rag import ANSWERS_NAME, AnswerRecord
 from scripts.judge_answers import (
     JUDGE_MD_NAME,
     JUDGEMENTS_NAME,
+    SAMPLE_JUDGE_MD_NAME,
+    SAMPLE_JUDGEMENTS_NAME,
     JudgeRecord,
     judge_card,
     judge_gates,
@@ -278,8 +280,23 @@ def test_a_limited_run_judges_the_first_questions_only_and_checks_no_threshold(
     assert run_main(paths, judge, str(run_dir), "--limit", "1") == 0
 
     assert len(judge.correct_calls) == 1
-    report = (run_dir / JUDGE_MD_NAME).read_text(encoding="utf-8")
+    report = (run_dir / SAMPLE_JUDGE_MD_NAME).read_text(encoding="utf-8")
     assert "--limit 1" in report
+    lines = (run_dir / SAMPLE_JUDGEMENTS_NAME).read_text(encoding="utf-8").splitlines()
+    assert [JudgeRecord.model_validate_json(line).id for line in lines] == ["q01"]
+    assert not (run_dir / JUDGEMENTS_NAME).exists()
+    assert not (run_dir / JUDGE_MD_NAME).exists()
+
+
+def test_a_sample_leaves_the_judgements_of_the_whole_run_as_they_were(paths: Paths) -> None:
+    run_dir = save_run(paths)
+    assert run_main(paths, FakeJudge(), str(run_dir)) == 0
+    full = {name: (run_dir / name).read_bytes() for name in (JUDGEMENTS_NAME, JUDGE_MD_NAME)}
+
+    assert run_main(paths, FakeJudge(correct_ok=False), str(run_dir), "--limit", "1") == 0
+
+    assert {name: (run_dir / name).read_bytes() for name in full} == full
+    assert (run_dir / SAMPLE_JUDGEMENTS_NAME).exists()
 
 
 def test_a_run_saved_before_the_answers_kept_their_documents_exits_2_before_any_call(

@@ -31,7 +31,7 @@ pytestmark = pytest.mark.anyio
 
 REPO = Path(__file__).resolve().parents[1]
 STDIO_TIMEOUT_S = 30  # a cold start of the subprocess takes ~2 s
-TOOL_NAMES = ["effective_price", "penalty_risk"]
+TOOL_NAMES = ["effective_price", "penalty_risk", "compare_deals"]
 WAREHOUSE = "Склад, с. Зелене"
 SETUP = FarmerSetup(playbook=make_playbook(), rates=make_rates())
 
@@ -129,6 +129,9 @@ async def test_the_output_schema_announces_every_field_of_the_answer(server: MCP
     schema = tools["effective_price"].output_schema
     assert schema is not None  # a client checks the answer against it: a field it lacks fails
     assert {"uah_per_t", "steps", "missing", "stale"} <= set(schema["properties"])
+    diff_schema = tools["compare_deals"].output_schema
+    assert diff_schema is not None
+    assert {"changed", "removed", "added", "matched"} <= set(diff_schema["properties"])
 
 
 # --- effective price
@@ -278,6 +281,63 @@ async def test_invalid_input_is_refused_with_the_field_named(
 
     assert "validation error" in text
     assert field in text
+
+
+# --- check against what was agreed
+
+
+def deal(**changes: Any) -> dict[str, Any]:
+    """3rd-class wheat at 9 800 UAH/t, FCA, paid 5 banking days after delivery, as JSON."""
+    values: dict[str, Any] = {
+        "crop": "wheat",
+        "price": {"currency": "UAH"},
+        "basis": "FCA",
+        "payment": {"days": 5, "days_type": "banking", "trigger": "after_delivery"},
+        "grades": [{"grade": "3", "amount_per_t": 9800}],
+    }
+    return values | changes
+
+
+async def test_a_contract_is_checked_against_what_was_agreed(server: MCPServer) -> None:
+    contract = deal(
+        grades=[{"grade": "3", "amount_per_t": 9500}],
+        payment={"days": 5, "days_type": "banking"},
+        penalties=[{"payer": "seller", "trigger": "late_delivery", "amount": 0.5}],
+    )
+
+    diff = answer(await call(server, "compare_deals", {"agreed": deal(), "contract": contract}))
+
+    assert diff["changed"] == [
+        {"field": "grades[3].amount_per_t", "agreed": 9800.0, "contract": 9500.0}
+    ]
+    assert diff["removed"] == [
+        {"field": "payment.trigger", "agreed": "after_delivery", "contract": None}
+    ]
+    assert [item["field"] for item in diff["added"]] == ["penalties[late_delivery/seller].amount"]
+    assert diff["matched"] == 5  # crop, currency, basis, payment days and their type
+
+
+async def test_a_deal_that_breaks_the_schema_is_refused_with_the_field_named(
+    server: MCPServer,
+) -> None:
+    broken = deal(delivery={"date_from": "2026-12-20", "date_to": "2026-12-01"})
+
+    text = error_text(await call(server, "compare_deals", {"agreed": deal(), "contract": broken}))
+
+    assert "validation error" in text
+    assert "date_from must be on or before date_to" in text
+
+
+async def test_a_term_put_where_the_schema_has_no_field_is_dropped_not_refused(
+    server: MCPServer,
+) -> None:
+    """Deal is the stage 1 schema, which ignores unknown fields; the description asks for the
+    schema's own fields, and a dropped term shows as removed, never as a silent match."""
+    misplaced = deal(price={"currency": "UAH", "amount_per_t": 9800}, grades=None)
+
+    diff = answer(await call(server, "compare_deals", {"agreed": deal(), "contract": misplaced}))
+
+    assert diff["removed"][0]["field"] == "grades[3].amount_per_t"
 
 
 # --- start

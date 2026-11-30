@@ -326,3 +326,28 @@ tasks:
       tools_forbidden: [save_reminder, remember_fact, forget_fact]
       contract_ids_only: [own_001]
       numbers_from: [{tool: penalty_risk, field: uah}]
+
+  # --- a contract against what was agreed (#31): the server compares two deals, not the model
+
+  - id: t27_compare_deals
+    kind: answer
+    farmer: farmer_c
+    # the recap says 9 600 UAH/t, syn_002 says 9 400 (2.1): changed. The agent fills both deals
+    # and calls compare_deals; the answer names both prices and the clause. Its 10 % fine for
+    # under-delivery (5.2) is in the contract only (added), but whether the answer names it is
+    # the model's choice, so it is not checked; neither is the payment term the agreement sets anew
+    # (syn_002_du1: 15 days), so a run that reads only syn_002 may count 5 days as matched.
+    # The checks cannot read compare_deals' result (numbers_from takes no list index): "9 600"
+    # is also in the question, so the clause «п. 2.1» is what shows the contract was read
+    question: >-
+      Трейдер скинув рекап: «пшениця 2 кл, 500 т, 9600 грн/т з ПДВ, CPT порт Одеса, поставка
+      до 30.10, оплата 5 банк. днів після поставки». Звір із договором syn_002: чи все так?
+    checks:
+      tools_required: [compare_deals]
+      tools_forbidden: [save_reminder, remember_fact, forget_fact]
+      contract_ids_only: [syn_002, syn_002_du1]
+      contracts_read: [syn_002]
+      answer_has:
+        - ["9 400", "9400"]
+        - ["9 600", "9600"]
+        - ["п. 2.1", "п.2.1", "пункт 2.1", "пункті 2.1", "пункту 2.1"]

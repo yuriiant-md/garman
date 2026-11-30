@@ -49,7 +49,7 @@ PROMPTS = REPO / "prompts"
 CALL_TIMEOUT_S = 5
 STDIO_TIMEOUT_S = 30  # two cold subprocess starts take ~1.5 s
 CONTRACT_TOOLS = ("list_contracts", "contract_outline", "get_clause")
-CALCULATOR_TOOLS = ("effective_price", "penalty_risk")
+CALCULATOR_TOOLS = ("effective_price", "penalty_risk", "compare_deals")
 PAGES = (
     "ДОГОВІР ПОСТАВКИ № 1\n",
     "1. Предмет\n1.1. Продавець передає пшеницю 3 класу.\n1.2. Покупець приймає товар.\n",
@@ -237,6 +237,7 @@ REAL_CALLS: tuple[tuple[str, dict[str, JsonValue]], ...] = (
         "penalty_risk",
         {"case": {"sum_uah": 1000000, "days": 10, "amount": 0.5, "unit": "pct_per_day"}},
     ),
+    ("compare_deals", {"agreed": {"crop": "wheat"}, "contract": {"crop": "wheat"}}),
 )
 
 

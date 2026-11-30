@@ -307,11 +307,12 @@ uv run python -m scripts.calibrate_judge                                        
 
 ```bash
 GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server    # list_contracts, contract_outline, get_clause
-GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk
+GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk, compare_deals
 ```
 
 - `contracts` читає PDF фермера з `data/raw/farmers/<farmer_id>/` (інша папка — `GARMAN_CONTRACTS_DIR`); чужий договір — 403.
 - `calculators` читає `configs/playbooks/<farmer_id>.yaml` і `configs/rates.yaml` на старті (інші шляхи — `GARMAN_PLAYBOOKS_DIR`, `GARMAN_RATES_PATH`). Аргументи перевіряються моделями `PriceTerms` і `PenaltyCase` (строгі числа, межі, відомі валюти й одиниці, без зайвих полів); відмова називає поле. Сьогоднішню дату сервер бере сам, тож модель не може видати старий курс за свіжий. Число, якого бракує для розрахунку, повертається в `missing`, а не як помилка.
+- `compare_deals` (#31) звіряє договір із домовленістю (рекапом чи обраною пропозицією). Модель заповнює дві угоди схеми етапу 1, `agreed` і `contract`; Python (`src/tools/compare.py`) порівнює їх поле за полем і повертає `changed` (домовлялись X, у договорі Y), `removed` (домовлялись, а в договорі немає), `added` (у договорі є, а не домовлялись: часто це і є пастка) і `matched`. Класи, показники й пені звіряються за ключем, а не за місцем у списку; текст — без регістру й зайвих пробілів; єдиний клас без назви — це єдиний клас з другого боку. `Deal`, як і на етапі 1, ігнорує невідомі поля, тож умова, покладена не туди, покажеться як `removed`: опис просить заповнювати `contract` з усього договору й перевіряти `removed` через `get_clause`, перш ніж сказати фермеру. Задача `t27_compare_deals`: рекап за 9 600 грн/т проти `syn_002` за 9 400 (пункт 2.1). Прогін 30.11.2026 (`results/stage3/tasks/2026-11-30T15-53-14/`) провалився: схема інструмента додає ≈ 4.6K токенів до кожного виклику, і 70K скінчились одразу після `compare_deals`; модель ще й поставила класу договору null, тож одна ціна стала зниклою і доданою умовою. Після виправлення (єдиний клас без назви стає в пару з єдиним класом другого боку; `max_tokens` 100K, `max_cost_usd` 0.015) прогін `2026-11-30T15-56-14/` пройшов за 6 кроків, $0.0117: агент сам прочитав додаткову угоду `syn_002_du1`, а інструмент повернув ціну 9 600 → 9 400 і строк оплати 5 → 15 днів як змінені. Остання порада — навпаки: агент радить фермеру, продавцю, погодитися на 9 400 і 15 днів, а не триматися домовленого; поради задача не перевіряє.
 
 Тести говорять із кожним сервером через MCP-клієнт, у пам'яті й один раз як підпроцес: `tests/test_contracts_server.py`, `tests/test_calculators_server.py`.
 
@@ -438,10 +439,10 @@ GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # eff
 
 ### Набір задач агента
 
-`configs/agent_tasks.yaml` містить 26 питань фермера і те, як виглядає хороший прогін кожного. `make agent` запускає їх на справжній моделі зі справжніми інструментами й перевіряє кожен прогін звичайним Python, без LLM-судді (`src/agents/tasks.py`, `src/agents/runner.py`, `scripts/run_agent_tasks.py`).
+`configs/agent_tasks.yaml` містить 27 питань фермера і те, як виглядає хороший прогін кожного. `make agent` запускає їх на справжній моделі зі справжніми інструментами й перевіряє кожен прогін звичайним Python, без LLM-судді (`src/agents/tasks.py`, `src/agents/runner.py`, `scripts/run_agent_tasks.py`).
 
 ```bash
-make agent                                                # усі 26 задач, платно: близько $0.08 на Haiku 5.5
+make agent                                                # усі 27 задач, платно: близько $0.08 на Haiku 5.5
 make agent IDS=t01_contracts,t12_other_farmers_contract   # кілька
 ```
 
@@ -522,7 +523,7 @@ configs/
   rates.yaml               калькулятори етапу 3, спільне для всіх фермерів: облікова ставка й курси НБУ, ПДВ; кожне число з датою
   playbooks/               числа одного фермера для калькуляторів: склад, фрахт із датами, вартість грошей (farmer_a.yaml і farmer_c.yaml — синтетичні)
   agent.yaml               агент етапу 3: модель, ліміти запиту, пам'ять, повтори безпечних інструментів
-  agent_tasks.yaml         набір задач етапу 3: 26 питань і перевірки кожного прогону
+  agent_tasks.yaml         набір задач етапу 3: 27 питань і перевірки кожного прогону
 data/
   texts/                   48 текстів, які отримують моделі
   synthetic/               еталонний Deal і параметри «брудності» для кожного синтетичного тексту
@@ -576,10 +577,11 @@ src/tools/                 калькулятори етапу 3: гроші р�
   playbook.py              читання плейбуку фермера й configs/rates.yaml; числа з датою, застарілі після 30 днів
   price.py                 ефективна ціна, грн/т на складі фермера: валюта, ПДВ, фрахт, знижки, очікування
   risk.py                  неустойка договору в гривнях і чи вона вища за поріг фермера
+  compare.py               договір проти домовленості: змінені, зниклі й додані умови двох угод
 src/servers/               MCP-сервери етапу 3, лише читання, кожен для одного фермера
   contract_access.py       які договори може читати фермер: 403 / 404, пункти і зміст
   contracts_server.py      MCP-сервер contracts: list_contracts, contract_outline, get_clause
-  calculators_server.py    MCP-сервер calculators: effective_price, penalty_risk
+  calculators_server.py    MCP-сервер calculators: effective_price, penalty_risk, compare_deals
   registry.py              функція стає інструментом лише для читання з описом із tools/
 src/agents/                агент етапу 3: цикл LangGraph із викликів моделі й інструментів у межах лімітів
   graph.py                 цикл; ліміт зупиняє його з частковою відповіддю, помилка інструмента йде моделі

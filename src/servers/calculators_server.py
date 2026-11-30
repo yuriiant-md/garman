@@ -1,4 +1,5 @@
-"""MCP server `calculators`: effective price and penalty risk in UAH for one farmer, over stdio.
+"""MCP server `calculators`: effective price and penalty risk in UAH for one farmer, and the
+check of a contract against what was agreed (compare_deals), over stdio.
 
     GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server
 
@@ -25,8 +26,10 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from src.schemas.deal import Deal
 from src.servers.registry import register_read_only
-from src.tools import price, risk
+from src.tools import compare, price, risk
+from src.tools.compare import DealDiff
 from src.tools.playbook import PLAYBOOKS_DIR, RATES_PATH, Playbook, Rates, load_playbook, load_rates
 from src.tools.price import EffectivePrice, PriceTerms
 from src.tools.risk import PenaltyCase, PenaltyRisk
@@ -67,8 +70,11 @@ def build_server(
     def penalty_risk(case: PenaltyCase) -> PenaltyRisk:
         return risk.penalty_risk(case, setup.playbook, setup.rates, clock())
 
+    def compare_deals(agreed: Deal, contract: Deal) -> DealDiff:
+        return compare.compare_deals(agreed, contract)
+
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
-    for func in (effective_price, penalty_risk):
+    for func in (effective_price, penalty_risk, compare_deals):
         register_read_only(server, func, tools_dir)
     return server
 

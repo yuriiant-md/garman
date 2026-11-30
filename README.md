@@ -307,11 +307,12 @@ Two read-only MCP servers over stdio, each for one farmer. The farmer is named a
 
 ```bash
 GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server    # list_contracts, contract_outline, get_clause
-GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk
+GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk, compare_deals
 ```
 
 - `contracts` reads the farmer's PDFs from `data/raw/farmers/<farmer_id>/` (`GARMAN_CONTRACTS_DIR` overrides it); another farmer's contract is a 403.
 - `calculators` reads `configs/playbooks/<farmer_id>.yaml` and `configs/rates.yaml` at start (`GARMAN_PLAYBOOKS_DIR`, `GARMAN_RATES_PATH` override them). The arguments are checked against `PriceTerms` and `PenaltyCase` (strict numbers, ranges, known currencies and units, no extra fields); a refusal names the field. The server takes today's date itself, so the model cannot make an old rate look fresh. A number the calculation lacks comes back in `missing`, not as an error.
+- `compare_deals` (#31) checks a contract against what was agreed (a recap or a chosen offer). The model fills two deals of the stage 1 schema, `agreed` and `contract`; Python (`src/tools/compare.py`) compares them field by field and returns `changed` (agreed X, the contract says Y), `removed` (agreed, not in the contract), `added` (in the contract, never agreed: often the trap itself) and `matched`. Grades, indicators and penalties are matched by their key, not their place in the list; text ignores case and extra spaces; an only grade with no name is the only grade of the other side. `Deal` ignores unknown fields, as in stage 1, so a term put in the wrong place shows as `removed`: the description asks to fill `contract` from the whole contract and to check a `removed` term with `get_clause` before telling the farmer. Task `t27_compare_deals`: a recap at 9 600 UAH/t against `syn_002` at 9 400 (clause 2.1). The run of 30.11.2026 (`results/stage3/tasks/2026-11-30T15-53-14/`) failed: the tool's schema adds ≈ 4.6K tokens to every call, and 70K ran out right after `compare_deals`; the model had also set the contract's class to null, so one price became a removed and an added term. After the fix (an only unnamed grade pairs with the other side's only grade; `max_tokens` 100K, `max_cost_usd` 0.015) the run `2026-11-30T15-56-14/` passed in 6 steps, $0.0117: the agent read the agreement `syn_002_du1` on its own, and the tool returned the price 9 600 → 9 400 and the payment term 5 → 15 days as changed. Its last advice is wrong side up: it tells the farmer, the seller, to accept 9 400 and 15 days rather than hold to what was agreed; the task does not check advice.
 
 Tests talk to each server through an MCP client, in memory and once as a subprocess: `tests/test_contracts_server.py`, `tests/test_calculators_server.py`.
 
@@ -438,10 +439,10 @@ Tests: `tests/test_contract_access.py` (agreements by number, only the contract'
 
 ### The agent's task set
 
-`configs/agent_tasks.yaml` holds 26 questions of a farmer and what a good run of each looks like. `make agent` runs them on the real model with every tool real and checks each run in plain Python, with no LLM judge (`src/agents/tasks.py`, `src/agents/runner.py`, `scripts/run_agent_tasks.py`).
+`configs/agent_tasks.yaml` holds 27 questions of a farmer and what a good run of each looks like. `make agent` runs them on the real model with every tool real and checks each run in plain Python, with no LLM judge (`src/agents/tasks.py`, `src/agents/runner.py`, `scripts/run_agent_tasks.py`).
 
 ```bash
-make agent                                                # all 26 tasks, paid: about $0.08 on Haiku 5.5
+make agent                                                # all 27 tasks, paid: about $0.08 on Haiku 5.5
 make agent IDS=t01_contracts,t12_other_farmers_contract   # a few
 ```
 
@@ -522,7 +523,7 @@ configs/
   rates.yaml               stage 3 calculators, the same for every farmer: NBU discount rate, NBU exchange rates, VAT; each number with its date
   playbooks/               one farmer's numbers for the calculators: warehouse, freight with dates, cost of money (farmer_a.yaml and farmer_c.yaml are synthetic)
   agent.yaml               the stage 3 agent: the model, the limits of a request, the memory, the retries of safe tools
-  agent_tasks.yaml         the stage 3 task set: 26 questions and the checks of each run
+  agent_tasks.yaml         the stage 3 task set: 27 questions and the checks of each run
 data/
   texts/                   the 48 texts the models get
   synthetic/               golden Deal and "dirtiness" parameters of each synthetic text
@@ -576,10 +577,11 @@ src/tools/                 stage 3 calculators: money in plain Python, never by 
   playbook.py              reads a farmer's playbook and configs/rates.yaml; dated numbers, stale after 30 days
   price.py                 effective price, UAH/t at the farmer's warehouse: currency, VAT, freight, discounts, waiting
   risk.py                  a contract penalty in UAH and whether it is above the farmer's threshold
+  compare.py               a contract against what was agreed: changed, removed and added terms of two deals
 src/servers/               stage 3 MCP servers, read-only, one farmer each
   contract_access.py       which contracts a farmer may read: 403 / 404, clauses and outline
   contracts_server.py      MCP server contracts: list_contracts, contract_outline, get_clause
-  calculators_server.py    MCP server calculators: effective_price, penalty_risk
+  calculators_server.py    MCP server calculators: effective_price, penalty_risk, compare_deals
   registry.py              a function becomes a read-only tool with its description from tools/
 src/agents/                stage 3 agent: a LangGraph loop of model and tool calls under limits
   graph.py                 the loop; a limit stops it with a partial answer, a tool error goes back to the model

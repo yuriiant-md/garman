@@ -5,14 +5,15 @@
 model: haiku-5.5
 limits:
   max_steps: 8            # model calls per request; a farmer's question needs 2-4
-  max_tokens: 70000       # input + output summed over every call: the tokens paid for
-  # Each call starts with ≈ 9.6K tokens of prompt and tool specs (agent_v3 and the profile
+  max_tokens: 100000      # input + output summed over every call: the tokens paid for
+  # Each call starts with ≈ 14.7K tokens of prompt and tool specs (agent_v3 and the profile
   # tools added ≈ 2K to the 7.6K of 25.11; agent_v4 ≈ 250 more, plus the farmer's corrections
-  # when there are any, see memory.feedback), so an honest request of 5 calls takes ≈ 55-60K;
-  # 50K stopped t04 on 26.11. On Haiku 5.5 (0.1 / 0.5 USD per 1M) 70K tokens cost ≈ 0.007 USD,
-  # so max_tokens stops first. max_cost_usd guards a dearer model: on gpt-4o the same tokens
-  # would cost ≈ 0.18 USD.
-  max_cost_usd: 0.01
+  # when there are any, see memory.feedback; compare_deals and its Deal schema ≈ 4.6K more, #31),
+  # so an honest request of 5 calls takes ≈ 80-85K; 50K stopped t04 on 26.11, 70K stopped t27
+  # on 30.11 after its 5th call. On Haiku 5.5 (0.1 / 0.5 USD per 1M) 100K tokens cost ≈ 0.01 USD,
+  # so max_tokens stops first under max_cost_usd. max_cost_usd guards a dearer model: on gpt-4o
+  # the same tokens would cost ≈ 0.26 USD.
+  max_cost_usd: 0.015
   tool_timeout_s: 20      # the calls of one turn, run in parallel; a reranked search takes ≈ 2 s
   request_timeout_s: 120  # the whole request; one model call may take up to 60 s (models.yaml)
 # What the agent remembers (src/agents/memory.py, src/agents/profile.py).

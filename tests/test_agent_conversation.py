@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from anthropic.types import MessageParam, ToolParam
 
-from src.agents.conversation import Memory, ask, confirm, record_feedback
+from src.agents.conversation import Memory, ask, confirm, farmer_text, record_feedback
 from src.agents.feedback import FeedbackStore, Rating
 from src.agents.graph import PARTIAL_HEADERS, Agent
 from src.agents.limits import FeedbackConfig, Limits, MemoryConfig, StopReason
@@ -16,6 +16,7 @@ from src.agents.memory import Dialogue, Summarizer
 from src.agents.model import ModelTurn
 from src.agents.profile import FactKey, ProfileStore
 from src.agents.profile_tool import profile_tools
+from src.documents.masking import FarmerIdentity
 from tests.agent_fixtures import Clock, FakeModel, turn
 from tests.agent_fixtures import ask as tool_request
 from tests.test_agent_graph import PRICES, SEARCH
@@ -373,3 +374,21 @@ def test_broken_feedback_does_not_stop_the_answer(
     assert trace.stop_reason == StopReason.ANSWERED
     assert system_of(model) == SYSTEM  # answered without the corrections
     assert "so-so" in caplog.text
+
+
+# --- the farmer's own details (#7)
+
+
+def test_the_model_keeps_the_tag_and_the_farmer_reads_the_name(profile: ProfileStore) -> None:
+    model = FakeModel(
+        turn("Оплату отримає [ГОСПОДАРСТВО] за 5 днів, п. 6.1; від трейдера — [ПІБ].")
+    )
+    identity = FarmerIdentity(farm=("ФГ «Зелений Гай»",))
+
+    trace, dialogue = ask(make_agent(model, profile), make_memory(profile), Dialogue(), "Коли?")
+
+    assert trace.answer is not None and "[ГОСПОДАРСТВО]" in trace.answer
+    assert "[ГОСПОДАРСТВО]" in dialogue.turns[0].answer  # the next question reads the tag too
+    assert farmer_text(trace, identity) == (
+        "Оплату отримає ФГ «Зелений Гай» за 5 днів, п. 6.1; від трейдера — [ПІБ]."
+    )

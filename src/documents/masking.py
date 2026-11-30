@@ -3,17 +3,34 @@
 Phones, IBANs, bank accounts, personal tax numbers (РНОКПП), emails and people's names become
 tags like [ТЕЛЕФОН] or [ПІБ]. Company names and their 8-digit ЄДРПОУ codes are public and stay,
 unless `company_codes=True` (the author's private contracts). A person reviews what was masked:
-names the rules missed go to extra_names.txt next to the raw file, and the text is masked again."""
+names the rules missed go to extra_names.txt next to the raw file, and the text is masked again.
+
+The farmer's own details (identity.yaml in the farmer's folder, never in git) are masked first,
+by their exact spellings, each kind under a tag of its own such as [ГОСПОДАРСТВО]. Those tags
+stand for one value each, so unmask() puts the farmer's details back into the text the farmer
+sees; [ПІБ] or [ТЕЛЕФОН] may stand for anyone and stay as they are."""
 
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Annotated
+
+import yaml
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from src.documents.pdf import clean_text
 
 EXTRA_NAMES_NAME = "extra_names.txt"
 EXTRA_ADDRESSES_NAME = "extra_addresses.txt"
 EXTRA_HIDDEN_NAME = "extra_hidden.txt"
+IDENTITY_NAME = "identity.yaml"
+# the tag of each of the farmer's own details; the order is the order of the fields
+IDENTITY_TAGS = {
+    "farm": "ГОСПОДАРСТВО",
+    "code": "КОД_ГОСПОДАРСТВА",
+    "director": "ДИРЕКТОР",
+    "address": "АДРЕСА_ГОСПОДАРСТВА",
+}
 PAGE_BREAK = "⟦page⟧"  # a line no masking rule touches: parts are masked as one text
 
 UPPER = "А-ЯІЇЄҐ"
@@ -98,6 +115,80 @@ NOT_NAMES = frozenset(
 )
 
 Found = list[tuple[str, str]]
+Spelling = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2)]
+
+
+class FarmerIdentity(BaseModel):
+    """The farmer's own details as contracts write them; the first spelling is shown back."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    farm: tuple[Spelling, ...] = ()  # "ФГ «Зелений Гай»", "«Зелений Гай»"
+    code: tuple[Spelling, ...] = ()  # ЄДРПОУ or РНОКПП
+    director: tuple[Spelling, ...] = ()  # "Коваленко Петро Іванович", "Коваленко П. І."
+    address: tuple[Spelling, ...] = ()
+
+    def tagged(self) -> list[tuple[str, str]]:
+        """(tag, spelling), longest first: "ФГ «Зелений Гай»" before "«Зелений Гай»"."""
+        pairs = [
+            (tag, spelling)
+            for field, tag in IDENTITY_TAGS.items()
+            for spelling in getattr(self, field)
+        ]
+        return sorted(pairs, key=lambda pair: -len(pair[1]))
+
+
+def load_identity(path: Path) -> FarmerIdentity:
+    """The farmer's identity.yaml; no file means no details to mask. A broken file is refused
+    with where and why, never with its values: the message goes to logs, the details must not."""
+    if not path.exists():
+        return FarmerIdentity()
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ValueError(f"{path.name}: cannot be read ({type(error).__name__})") from None
+    except yaml.YAMLError as error:  # its text quotes the broken line
+        mark = getattr(error, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValueError(f"{path.name}: not valid YAML{where}") from None
+    try:
+        return FarmerIdentity.model_validate(data or {})
+    except ValidationError as error:  # its text quotes the input
+        reasons = "; ".join(
+            f"{'.'.join(map(str, item['loc'])) or 'file'}: {item['msg']}"
+            for item in error.errors(include_input=False, include_url=False)
+        )
+        raise ValueError(f"{path.name}: {reasons}") from None
+
+
+def _director_surnames(identity: FarmerIdentity) -> tuple[str, ...]:
+    """The surname words of the director's spellings, for the rules that mask its other forms:
+    "Коваленка" or "Коваленко" alone become [ПІБ], since no tag can stand for every case."""
+    words = (word for spelling in identity.director for word in WORD.findall(spelling))
+    return tuple(
+        word
+        for word in words
+        if len(word) >= MIN_STEM
+        and not FIRST_NAME.fullmatch(word)
+        and not PATRONYMIC.fullmatch(word)
+    )
+
+
+def unmask(text: str, identity: FarmerIdentity) -> str:
+    """The farmer's own details back in place of their tags; every other tag stays."""
+    for field, tag in IDENTITY_TAGS.items():
+        spellings = getattr(identity, field)
+        if spellings:
+            text = text.replace(f"[{tag}]", spellings[0])
+    return text
+
+
+def _mask_identity(text: str, identity: FarmerIdentity, found: Found) -> str:
+    """Each spelling as a whole, even broken across lines; never a part of a longer word."""
+    for tag, spelling in identity.tagged():
+        words = r"\s+".join(re.escape(word) for word in spelling.split())
+        text = _replace(re.compile(rf"(?<!\w){words}(?!\w)"), text, tag, found)
+    return text
 
 
 def mask_pii(
@@ -107,15 +198,18 @@ def mask_pii(
     extra_hidden: tuple[str, ...] = (),
     *,
     company_codes: bool = False,
+    identity: FarmerIdentity | None = None,
 ) -> tuple[str, Found]:
     found: Found = []
+    if identity is not None:
+        text = _mask_identity(text, identity, found)
     text = _mask_listed(text, extra_hidden, "ПРИХОВАНО", found)
     text = _mask_listed(text, extra_addresses, "АДРЕСА", found)  # a sole trader's home address
     if company_codes:
         text = _replace(COMPANY_CODE, text, "ЄДРПОУ", found)
     for kind, pattern in CODE_PATTERNS:
         text = _replace(pattern, text, kind, found)
-    surnames = list(extra_names)
+    surnames = [*extra_names, *(_director_surnames(identity) if identity else ())]
     text = _mask_full_names(text, surnames, found)
     text = _mask_initials(text, surnames, found)
     text = _mask_first_names(text, surnames, found)
@@ -270,7 +364,11 @@ def read_reviewer_list(path: Path) -> tuple[str, ...]:
 
 
 def mask_parts(
-    texts: Sequence[str], raw_dir: Path, *, company_codes: bool = False
+    texts: Sequence[str],
+    raw_dir: Path,
+    *,
+    company_codes: bool = False,
+    identity: FarmerIdentity | None = None,
 ) -> tuple[tuple[str, ...], Found]:
     """Mask all parts as one text, as stage 1 did: a surname found on page 1 is hidden on page 5.
     Lists a reviewer added (extra_names.txt and others) are read from the folder of the raw file."""
@@ -281,6 +379,7 @@ def mask_parts(
         read_reviewer_list(raw_dir / EXTRA_ADDRESSES_NAME),
         read_reviewer_list(raw_dir / EXTRA_HIDDEN_NAME),
         company_codes=company_codes,
+        identity=identity,
     )
     parts = tuple(part.strip("\n") for part in masked.split(PAGE_BREAK))
     if len(parts) != len(texts):

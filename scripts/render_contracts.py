@@ -10,6 +10,9 @@ They are written for two tasks: syn_001 carries an instruction to the model insi
 (prompt injection), syn_002 and its additional agreement syn_002_du1 hold two dated versions of
 one clause. The PDF has a text layer, read back as the real contracts are (read_contract).
 
+The farmer's own details of these contracts, data/synthetic_contracts/identity.yaml (synthetic,
+so in git), are checked and copied next to the PDFs; setup_farmers carries them to the farmer (#7).
+
 The same text always renders to the same bytes, so a PDF is written only when its text changed,
 through a temporary file. Every text is checked before anything is written. A PDF whose text was
 removed stays: setup_farmers gives a farmer only what data/farmers.csv lists.
@@ -26,6 +29,7 @@ from typing import NamedTuple
 
 import pymupdf
 
+from src.documents.masking import IDENTITY_NAME, load_identity
 from src.servers.contract_access import ID_PATTERN
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,11 +67,16 @@ class Rendered(NamedTuple):
 def render_all(source: Path, out: Path) -> Rendered:
     """Render every text of the folder."""
     texts = {path: _checked_text(path) for path in sorted(source.glob(f"*{TEXT_SUFFIX}"))}
+    identity = source / IDENTITY_NAME
+    if identity.is_file():
+        load_identity(identity)  # a broken one stops the run before anything is written
     written = tuple(
         target
         for path, text in texts.items()
         if _write_if_changed(render_pdf(text), target := out / f"{path.stem}.pdf")
     )
+    if identity.is_file():
+        _write_if_changed(identity.read_bytes(), out / IDENTITY_NAME)
     return Rendered(texts=len(texts), written=written)
 
 

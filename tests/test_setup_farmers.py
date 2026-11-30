@@ -11,7 +11,12 @@ from scripts.setup_farmers import (
     load_farmers,
     main,
 )
-from src.documents.masking import EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME, EXTRA_NAMES_NAME
+from src.documents.masking import (
+    EXTRA_ADDRESSES_NAME,
+    EXTRA_HIDDEN_NAME,
+    EXTRA_NAMES_NAME,
+    IDENTITY_NAME,
+)
 from src.rag.sources import DocType, load_sources
 from src.tools.playbook import PLAYBOOKS_DIR
 
@@ -19,7 +24,7 @@ SOURCES_HEADER = (
     "doc_id,doc_type,format,title,short_title,source_url,raw_path,version_date,in_force,"
     "cites_commercial_code,articles,retrieved_on\n"
 )
-MASKING_LISTS = (EXTRA_NAMES_NAME, EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME)
+MASKING_LISTS = (EXTRA_NAMES_NAME, EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME, IDENTITY_NAME)
 
 
 def write_sources(path: Path, *rows: str) -> Path:

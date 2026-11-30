@@ -316,6 +316,14 @@ GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # eff
 
 Tests talk to each server through an MCP client, in memory and once as a subprocess: `tests/test_contracts_server.py`, `tests/test_calculators_server.py`.
 
+**What the model sees of a contract (#7).** The `contracts` server masks every contract before any of it leaves the server, with the stage 1 and 2 code (`src/documents/masking.py`):
+
+- masked: emails, IBANs and bank accounts, phones, personal tax numbers (РНОКПП, ІПН), company codes (ЄДРПОУ), people's names the rules find (a full name, a name with initials, a name with a patronymic), and the strings a reviewer listed next to the PDF (`extra_names.txt`, `extra_addresses.txt`, `extra_hidden.txt`);
+- the farmer's own details, first and by exact spelling, from `identity.yaml` in the farmer's folder (`data/raw/farmers/<farmer_id>/`, never in git): the farm, its code, the director and the address, each under a tag of its own (`[ГОСПОДАРСТВО]`, `[КОД_ГОСПОДАРСТВА]`, `[ДИРЕКТОР]`, `[АДРЕСА_ГОСПОДАРСТВА]`). These tags stand for one value each, so the bot puts the farmer's details back into the answer the farmer reads (`conversation.farmer_text`); the model, the trace and the dialogue keep the tags. The server reads `identity.yaml` once, at start: after a change, restart it. A broken file stops the start with the field and the reason, never with its values;
+- not masked: prices, volumes, dates, basis, quality limits and clause numbers, which the answers are about, and the names of trading companies, which are public.
+
+What it misses, honestly: a surname written alone, with no first name, initials or patronymic, unless a reviewer listed it or it is the director's (then any of its forms becomes `[ПІБ]`, which cannot be put back); a spelling of the farmer's details that `identity.yaml` does not list (another case, such as «Коваленка П. І.», is another spelling); a third party's tag such as `[ПІБ]` stays a tag in the answer too, as it may stand for anyone. Photos of contracts are left to #32. The synthetic farmer_c has a synthetic `identity.yaml` (`data/synthetic_contracts/`), and `syn_002` names its farm in clauses 6.2 and 7.3.
+
 ### The agent as an MCP client
 
 The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v4.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
@@ -527,7 +535,7 @@ configs/
 data/
   texts/                   the 48 texts the models get
   synthetic/               golden Deal and "dirtiness" parameters of each synthetic text
-  synthetic_contracts/     stage 3: contracts written for the injection and version tasks (make farmers)
+  synthetic_contracts/     stage 3: contracts written for the injection and version tasks, and their farmer's identity.yaml (make farmers)
   golden/                  golden deals of the Prozorro and own contracts + RULES.md
   prozorro_sources.csv     which Prozorro tender each contract comes from
   own_sources.csv          which PDF and contract number each own contract comes from
@@ -570,7 +578,7 @@ src/extraction/
   metrics.py               metrics table model × prompt × sampling
 src/documents/
   pdf.py                   the text layer of a PDF; page numbers, headers and footers removed
-  masking.py               personal data in contracts, laws and decisions becomes tags like [ПІБ]
+  masking.py               personal data in contracts, laws and decisions becomes tags like [ПІБ]; the farmer's own details too, and back
   contract.py              a contract PDF: masked pages and its clauses, for stage 2 and the contracts server
 src/tools/                 stage 3 calculators: money in plain Python, never by the model
   money.py                 Decimal arithmetic: rounding to the kopeck, the cost of waiting, banking days

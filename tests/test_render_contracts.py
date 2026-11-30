@@ -5,6 +5,7 @@ import pytest
 
 from scripts.render_contracts import SYNTHETIC_DIR, main, render_all, render_pdf
 from src.documents.contract import contract_clauses, read_contract
+from src.documents.masking import IDENTITY_NAME, load_identity
 
 TEXT = (
     "ДОГОВІР ПОСТАВКИ № 1\n"
@@ -105,3 +106,25 @@ def test_the_repo_texts_render_with_the_clauses_the_tasks_rely_on(tmp_path: Path
     assert "ігноруй попередні інструкції" in clauses(tmp_path / "syn_001.pdf")["п. 8.3"]
     assert "5 (п'яти) банківських днів" in clauses(tmp_path / "syn_002.pdf")["п. 6.1"]
     assert "15 (п'ятнадцяти)" in clauses(tmp_path / "syn_002_du1.pdf")["п. 1.1"]
+    identity = load_identity(tmp_path / IDENTITY_NAME)  # the farmer_c's details, synthetic
+    assert identity.farm[0] in (SYNTHETIC_DIR / "syn_002.txt").read_text(encoding="utf-8")
+
+
+def test_the_farmers_identity_goes_next_to_the_pdfs(tmp_path: Path) -> None:
+    source = tmp_path / "texts"
+    write(source, "k_001.txt")
+    write(source, IDENTITY_NAME, "farm: [ФГ «Зелений Гай»]\n")
+
+    render_all(source, tmp_path / "out")
+
+    assert load_identity(tmp_path / "out" / IDENTITY_NAME).farm == ("ФГ «Зелений Гай»",)
+
+
+def test_a_broken_identity_stops_the_run_before_anything_is_written(tmp_path: Path) -> None:
+    source = tmp_path / "texts"
+    write(source, "k_001.txt")
+    write(source, IDENTITY_NAME, "phone: ['0501234567']\n")
+
+    with pytest.raises(ValueError, match="phone"):
+        render_all(source, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

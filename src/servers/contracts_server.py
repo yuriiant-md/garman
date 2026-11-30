@@ -27,6 +27,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from src.documents.masking import IDENTITY_NAME, load_identity
 from src.servers.contract_access import (
     CLAUSE_PATTERN,
     ID_PATTERN,
@@ -101,7 +102,8 @@ def shelf_from_env(env: Mapping[str, str]) -> ContractShelf:
     if not farmer_id:
         raise ValueError(f"{FARMER_ENV} is not set: the server serves one farmer, named at start")
     root = Path(env[CONTRACTS_DIR_ENV]) if env.get(CONTRACTS_DIR_ENV) else DEFAULT_CONTRACTS_DIR
-    return ContractShelf(root=root, farmer_id=farmer_id)
+    identity = load_identity(root / farmer_id / IDENTITY_NAME)  # a broken file stops the start
+    return ContractShelf(root=root, farmer_id=farmer_id, identity=identity)
 
 
 def main() -> None:

@@ -6,6 +6,7 @@ import pymupdf
 import pytest
 
 from src.documents import contract
+from src.documents.masking import FarmerIdentity
 from src.servers import contract_access
 from src.servers.contract_access import (
     PREVIEW_CHARS,
@@ -384,3 +385,27 @@ def test_a_changed_file_is_read_again(root: Path, shelf: ContractShelf, reads: l
     shelf.outline("k_001")
 
     assert reads == ["k_001.pdf", "k_001.pdf"]
+
+
+# --- the farmer's own details (#7)
+
+OWN = ("1.1. Продавець ФГ «Зелений Гай», код 12345678, передає пшеницю.\n1.2. Покупець платить.\n",)
+
+
+def test_the_farmers_own_details_leave_the_server_as_their_tags(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(contract, "pdf_pages", lambda path: OWN)
+    identity = FarmerIdentity(farm=("ФГ «Зелений Гай»",), code=("12345678",))
+
+    masked = ContractShelf(root=root, farmer_id="farmer_a", identity=identity)
+    plain = ContractShelf(root=root, farmer_id="farmer_a")
+
+    assert masked.clause("k_001", "1.1").text == (
+        "1.1. Продавець [ГОСПОДАРСТВО], код [КОД_ГОСПОДАРСТВА], передає пшеницю."
+    )
+    assert "[ГОСПОДАРСТВО]" in masked.outline("k_001")[0].preview
+    # the same file under another identity is read again, not taken from the cache
+    assert plain.clause("k_001", "1.1").text == (
+        "1.1. Продавець ФГ «Зелений Гай», код [ЄДРПОУ], передає пшеницю."
+    )

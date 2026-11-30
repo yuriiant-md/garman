@@ -9,12 +9,15 @@ The model names a contract only by its id. The id is checked against ID_PATTERN 
 built, so "../", an absolute path or a file name never reach the file system. The file must also
 resolve inside the farmer's own folder: a symlink out of it is denied like another farmer's file.
 
+The text is masked before it leaves the server (src/documents/masking.py), and the farmer's own
+details from identity.yaml in the same folder are masked first, under tags of their own (#7).
+
 403 for another farmer's contract, 404 for one that is nowhere. The two differ so that the agent
 can tell the farmer why it cannot answer (#24); the cost is that a 403 says such a contract exists.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -22,6 +25,7 @@ from typing import NamedTuple
 from pydantic import BaseModel, ConfigDict
 
 from src.documents.contract import NoTextError, contract_clauses, read_contract
+from src.documents.masking import FarmerIdentity
 from src.rag.structure import CLAUSE_REF, Unit
 
 ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, slashes or spaces
@@ -89,6 +93,7 @@ class _Numbered(NamedTuple):
 class ContractShelf:
     root: Path
     farmer_id: str
+    identity: FarmerIdentity = field(default_factory=FarmerIdentity)  # masked first in every text
 
     def __post_init__(self) -> None:
         if not re.fullmatch(ID_PATTERN, self.farmer_id):
@@ -105,19 +110,19 @@ class ContractShelf:
 
     def contracts(self) -> tuple[ContractSummary, ...]:
         """The farmer's own contracts; one that cannot be read is listed with a note."""
-        return tuple(_summary(path) for path in self._own_files())
+        return tuple(_summary(path, self.identity) for path in self._own_files())
 
     def outline(self, contract_id: str) -> tuple[OutlineItem, ...]:
         """The numbered clauses of one contract, each with its section and a short preview."""
         return tuple(
             OutlineItem(number=item.number, section=item.unit.section, preview=_preview(item.unit))
-            for item in _clauses(self._path(contract_id))
+            for item in _clauses(self._path(contract_id), self.identity)
         )
 
     def clause(self, contract_id: str, number: str) -> Clause:
         if not re.fullmatch(CLAUSE_PATTERN, number):
             raise InvalidRequest(f"invalid clause {number!r}: expected a number such as 7.3")
-        for item in _clauses(self._path(contract_id)):
+        for item in _clauses(self._path(contract_id), self.identity):
             if item.number == number:
                 return Clause(
                     contract_id=contract_id,
@@ -178,9 +183,9 @@ class ContractShelf:
         )
 
 
-def _summary(path: Path) -> ContractSummary:
+def _summary(path: Path, identity: FarmerIdentity) -> ContractSummary:
     try:
-        return ContractSummary(contract_id=path.stem, clauses=len(_clauses(path)))
+        return ContractSummary(contract_id=path.stem, clauses=len(_clauses(path, identity)))
     except UnreadableContract as error:
         return ContractSummary(contract_id=path.stem, clauses=0, note=str(error))
 
@@ -190,15 +195,16 @@ def _preview(unit: Unit) -> str:
     return text if len(text) <= PREVIEW_CHARS else text[: PREVIEW_CHARS - 1] + "…"
 
 
-def _clauses(path: Path) -> tuple[_Numbered, ...]:
-    return _read(path, path.stat().st_mtime_ns)
+def _clauses(path: Path, identity: FarmerIdentity) -> tuple[_Numbered, ...]:
+    return _read(path, path.stat().st_mtime_ns, identity)
 
 
 @lru_cache(maxsize=CACHE_SIZE)
-def _read(path: Path, mtime_ns: int) -> tuple[_Numbered, ...]:
-    """The numbered clauses, read once; mtime_ns is in the key: a changed file is read again."""
+def _read(path: Path, mtime_ns: int, identity: FarmerIdentity) -> tuple[_Numbered, ...]:
+    """The numbered clauses, read once; mtime_ns and the identity are in the key: a changed
+    file or a changed identity.yaml is read again."""
     try:
-        document = read_contract(path, doc_id=path.stem)
+        document = read_contract(path, doc_id=path.stem, identity=identity)
     except NoTextError as error:  # ours: names the id, not the path, and says what to do
         raise UnreadableContract(str(error)) from None
     except (ValueError, RuntimeError):  # pymupdf's own text may name the path on the server

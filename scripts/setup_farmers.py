@@ -5,7 +5,8 @@
 Each row of data/farmers.csv gives a contract of the stage 2 corpus (data/rag_sources.csv) to a
 farmer. The PDF is copied, not linked, to data/raw/farmers/<farmer_id>/<contract_id>.pdf: the
 server denies a symlink out of the farmer's folder. The reviewer's masking lists next to the PDF
-(extra_names.txt and others) are copied too, so the server masks the text as stage 2 did. Every
+(extra_names.txt and others) are copied too, so the server masks the text as stage 2 did, and so
+is the farmer's identity.yaml, the farmer's own details the server masks first (#7). Every
 row is checked before anything is copied. A PDF in a farmer's folder that the list does not name
 stops the run with exit code 2, so `make agent` does not start on a stale layout; it is never
 deleted, that is the user's to do. Nothing laid out here goes to git: data/raw/ is ignored.
@@ -22,7 +23,12 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from scripts.render_contracts import SYNTHETIC_FOLDER
-from src.documents.masking import EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME, EXTRA_NAMES_NAME
+from src.documents.masking import (
+    EXTRA_ADDRESSES_NAME,
+    EXTRA_HIDDEN_NAME,
+    EXTRA_NAMES_NAME,
+    IDENTITY_NAME,
+)
 from src.rag.sources import DocFormat, DocType, Source, load_sources
 from src.servers.contract_access import ID_PATTERN
 from src.servers.contracts_server import DEFAULT_CONTRACTS_DIR
@@ -31,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FARMERS_PATH = ROOT / "data" / "farmers.csv"
 SOURCES_PATH = ROOT / "data" / "rag_sources.csv"
 RAW_ROOT = ROOT / "data" / "raw"
-MASKING_LISTS = (EXTRA_NAMES_NAME, EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME)
+MASKING_LISTS = (EXTRA_NAMES_NAME, EXTRA_ADDRESSES_NAME, EXTRA_HIDDEN_NAME, IDENTITY_NAME)
 PDF_SUFFIX = ".pdf"
 
 

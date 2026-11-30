@@ -13,6 +13,7 @@ from mcp.types import CallToolResult, TextContent
 
 from src.agents.tools import load_tool_description
 from src.documents import contract
+from src.documents.masking import IDENTITY_NAME, FarmerIdentity
 from src.servers import contract_access
 from src.servers.contract_access import ContractShelf
 from src.servers.contracts_server import (
@@ -218,6 +219,23 @@ def test_the_farmer_and_the_folder_come_from_the_environment(root: Path) -> None
     shelf = shelf_from_env({FARMER_ENV: "farmer_a", CONTRACTS_DIR_ENV: str(root)})
 
     assert (shelf.root, shelf.farmer_id) == (root, "farmer_a")
+    assert shelf.identity == FarmerIdentity()  # no identity.yaml: no details of the farmer
+
+
+def test_the_farmers_identity_is_read_from_the_farmers_own_folder(root: Path) -> None:
+    (root / "farmer_a" / IDENTITY_NAME).write_text("farm: [ФГ «Зелений Гай»]\n", encoding="utf-8")
+
+    shelf = shelf_from_env({FARMER_ENV: "farmer_a", CONTRACTS_DIR_ENV: str(root)})
+
+    assert shelf.identity == FarmerIdentity(farm=("ФГ «Зелений Гай»",))
+
+
+@pytest.mark.parametrize("text", ["farm: [ФГ\n", "phone: ['0501234567']\n"])
+def test_a_broken_identity_stops_the_start(root: Path, text: str) -> None:
+    (root / "farmer_a" / IDENTITY_NAME).write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="identity|phone"):
+        shelf_from_env({FARMER_ENV: "farmer_a", CONTRACTS_DIR_ENV: str(root)})
 
 
 def test_a_server_without_a_farmer_does_not_start(root: Path) -> None:

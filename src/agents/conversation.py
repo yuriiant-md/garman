@@ -12,7 +12,9 @@ farmer's own words, one line each. The summary is the model's own text and stays
 messages, as data.
 
 record_feedback() writes the farmer's rating or correction of an answer; the bot calls it, not
-the model, so no document can write a correction.
+the model, so no document can write a correction. farmer_text() is what the bot shows: the answer
+with the farmer's own details back in place of their tags; the model, the trace and the dialogue
+keep the tags (#7).
 
 The functions take a Dialogue and return a new one; nothing is kept between calls but the
 profile file. A session is a new Dialogue; a new agent may serve it, only the profile carries
@@ -40,6 +42,7 @@ from src.agents.limits import StopReason
 from src.agents.memory import Dialogue, Summarizer
 from src.agents.profile import BrokenProfile, Fact, ProfileStore
 from src.agents.trace import Trace
+from src.documents.masking import FarmerIdentity, unmask
 
 PROFILE_HEADER = "# Farmer profile"
 PROFILE_NOTE = (
@@ -165,6 +168,11 @@ def _corrections(memory: Memory) -> tuple[Feedback, ...]:
     except (BrokenFeedback, sqlite3.Error, OSError) as error:
         logger.error("corrections not used: %s: %s", type(error).__name__, error)
         return ()
+
+
+def farmer_text(trace: Trace, identity: FarmerIdentity) -> str:
+    """The answer as the farmer reads it: the farmer's own details back in place of their tags."""
+    return unmask(trace.answer or NO_ANSWER.format(reason=trace.stop_reason), identity)
 
 
 def _after(trace: Trace, dialogue: Dialogue) -> Dialogue:

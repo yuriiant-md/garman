@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from src.documents.masking import mask_pii
+from src.documents.masking import (
+    IDENTITY_NAME,
+    FarmerIdentity,
+    load_identity,
+    mask_parts,
+    mask_pii,
+    unmask,
+)
 
 
 def masked(text: str, extra_names: tuple[str, ...] = ()) -> str:
@@ -276,3 +283,110 @@ def test_masks_extra_address_even_when_split_across_lines():
 
     assert result == "ФОП [ПІБ]\n[АДРЕСА], тел"
     assert ("АДРЕСА", "смт. Іванівка, вул.\nСадова 7А") in found
+
+
+# --- the farmer's own details (#7): exact spellings, masked first, shown back to the farmer
+
+IDENTITY = FarmerIdentity(
+    farm=("ФГ «Зелений Гай»", "«Зелений Гай»"),
+    code=("12345678",),
+    director=("Коваленко Петро Іванович", "Коваленко П. І."),
+    address=("с. Зелене, вул. Польова, 1",),
+)
+
+
+def test_the_farmers_own_details_get_tags_of_their_own_before_any_other_rule() -> None:
+    text = "Продавець: ФГ «Зелений Гай», код ЄДРПОУ 12345678, директор Коваленко Петро Іванович"
+
+    result, found = mask_pii(text, company_codes=True, identity=IDENTITY)
+
+    assert result == (
+        "Продавець: [ГОСПОДАРСТВО], код ЄДРПОУ [КОД_ГОСПОДАРСТВА], директор [ДИРЕКТОР]"
+    )
+    assert ("ДИРЕКТОР", "Коваленко Петро Іванович") in found
+
+
+def test_the_longest_spelling_goes_first_and_a_line_break_does_not_hide_one() -> None:
+    text = "ФГ «Зелений Гай» і «Зелений Гай»; адреса: с. Зелене,\nвул. Польова, 1; Коваленко П. І."
+
+    result = mask_pii(text, identity=IDENTITY)[0]
+
+    assert result == ("[ГОСПОДАРСТВО] і [ГОСПОДАРСТВО]; адреса: [АДРЕСА_ГОСПОДАРСТВА]; [ДИРЕКТОР]")
+
+
+def test_a_spelling_is_not_masked_inside_a_longer_word() -> None:
+    identity = FarmerIdentity(farm=("Зелений Гай",))
+
+    assert mask_pii("ТОВ Зелений Гайовий", identity=identity)[0] == "ТОВ Зелений Гайовий"
+
+
+def test_the_farmer_sees_the_first_spelling_and_other_tags_stay() -> None:
+    answer = "[ГОСПОДАРСТВО] отримає оплату; підписує [ДИРЕКТОР], від трейдера — [ПІБ]."
+
+    assert unmask(answer, IDENTITY) == (
+        "ФГ «Зелений Гай» отримає оплату; підписує Коваленко Петро Іванович, від трейдера — [ПІБ]."
+    )
+
+
+def test_a_tag_of_a_detail_the_farmer_did_not_give_stays_a_tag() -> None:
+    assert unmask("[ДИРЕКТОР], [ГОСПОДАРСТВО]", FarmerIdentity(farm=("ФГ «Колос»",))) == (
+        "[ДИРЕКТОР], ФГ «Колос»"
+    )
+
+
+def test_the_identity_is_masked_on_every_page(tmp_path: Path) -> None:
+    pages = ["Продавець — ФГ «Зелений Гай».", "Підпис: Коваленко П. І."]
+
+    masked_pages, _ = mask_parts(pages, tmp_path, identity=IDENTITY)
+
+    assert masked_pages == ("Продавець — [ГОСПОДАРСТВО].", "Підпис: [ДИРЕКТОР]")
+
+
+def test_no_identity_file_means_no_details_of_the_farmer(tmp_path: Path) -> None:
+    assert load_identity(tmp_path / IDENTITY_NAME) == FarmerIdentity()
+    assert mask_pii("ФГ «Зелений Гай»", identity=FarmerIdentity())[0] == "ФГ «Зелений Гай»"
+
+
+def test_an_identity_file_is_read_and_checked(tmp_path: Path) -> None:
+    path = tmp_path / IDENTITY_NAME
+    path.write_text("farm: [ФГ «Зелений Гай»]\ncode: ['12345678']\n", encoding="utf-8")
+
+    assert load_identity(path) == FarmerIdentity(farm=("ФГ «Зелений Гай»",), code=("12345678",))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "farm: ['ФГ «Секрет»']\nphone: ['0501234567']\n",  # a field that is not one
+        "farm: 'ФГ «Секрет»'\n",  # a string, not a list
+        "code: [12345678]\n",  # a number, not text
+        "farm: [ФГ «Секрет\n",  # not YAML: the error would quote the line
+        "- ФГ «Секрет»\n",  # a list, not the fields
+    ],
+)
+def test_a_broken_identity_is_refused_without_its_values(tmp_path: Path, text: str) -> None:
+    path = tmp_path / IDENTITY_NAME
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError) as refused:
+        load_identity(path)
+
+    message = str(refused.value)
+    assert message.startswith(IDENTITY_NAME)
+    assert not any(value in message for value in ("Секрет", "0501234567", "12345678"))
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+def test_an_identity_that_cannot_be_read_is_refused(tmp_path: Path) -> None:
+    (tmp_path / IDENTITY_NAME).mkdir()
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        load_identity(tmp_path / IDENTITY_NAME)
+
+
+def test_the_directors_surname_in_another_form_is_still_masked() -> None:
+    text = "Підписує Коваленко П. І.; копію отримав Коваленко; від Коваленка."
+
+    result = mask_pii(text, identity=IDENTITY)[0]
+
+    assert result == "Підписує [ДИРЕКТОР]; копію отримав [ПІБ]; від [ПІБ]."

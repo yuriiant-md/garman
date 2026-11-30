@@ -7,7 +7,7 @@ The agent gets what the bot will give it: the MCP servers `contracts` and `calcu
 for the task's farmer (data/raw/farmers/, laid out by scripts/setup_farmers.py), search_corpus
 over the stage 2 index, save_reminder and the profile tools (runner.py). The model, the limits
 and the retries are those of configs/agent.yaml; the prompt is prompts/agent_v4.md with the
-servers' instructions.
+servers' instructions; a dialogue over its cap is summarized with prompts/summary_v1.md.
 The run goes to results/stage3/tasks/<start>/ (runner.py); about $0.003 a task on Haiku 5.5.
 """
 
@@ -27,7 +27,8 @@ from scripts.index_rag import QDRANT_URL, STRUCTURAL_COLLECTION, reachable_clien
 from src.agents.corpus_tool import search_corpus_tool
 from src.agents.limits import AGENT_CONFIG_PATH, AgentConfig, load_agent_config
 from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
-from src.agents.model import AnthropicChatModel
+from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
+from src.agents.model import AnthropicChatModel, ChatModel
 from src.agents.runner import RESULTS_DIR, SUMMARY_NAME, RunnerSetup, run_tasks
 from src.agents.tasks import TASKS_PATH, Task, coverage_problems, load_tasks
 from src.agents.tools import AgentTool
@@ -61,6 +62,7 @@ class AgentRun:
     context: ContextSettings  # of configs/answer.yaml: what search_corpus packs
     chunks: tuple[Chunk, ...]
     warnings: tuple[str, ...]  # what the whole set lacks for the course (tasks.coverage_problems)
+    summary_prompt: Prompt  # prompts/summary_v1.md: folds a dialogue over its cap
 
 
 def select_tasks(tasks: Sequence[Task], ids: str | None) -> tuple[Task, ...]:
@@ -112,6 +114,18 @@ def load_run(args: argparse.Namespace) -> AgentRun:
         context=load_answer_config().context,
         chunks=read_jsonl(args.chunks, Chunk),
         warnings=() if args.ids else tuple(coverage_problems(task_set)),
+        summary_prompt=load_prompt(SUMMARY_PROMPT_PATH),
+    )
+
+
+def build_summarizer(run: AgentRun, model: ChatModel) -> Summarizer:
+    """The dialogue's summary on the agent's own model, as the bot will make it."""
+    return Summarizer(
+        model=model,
+        prompt=run.summary_prompt.text,
+        prompt_version=run.summary_prompt.version,
+        prices=run.prices,
+        memory=run.config.memory,
     )
 
 
@@ -175,8 +189,9 @@ def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) ->
         def tools_for(farmer: str) -> tuple[AgentTool, ...]:
             return (*connections[farmer].tools, corpus)
 
+        model = AnthropicChatModel(run.model)
         setup = RunnerSetup(
-            model=AnthropicChatModel(run.model),
+            model=model,
             model_name=run.config.model,
             prices=run.prices,
             system=system_prompt(run.prompt.text, instructions),
@@ -185,6 +200,7 @@ def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) ->
             tools_for=tools_for,
             contracts_root=args.contracts_dir,
             today=run.today,
+            summarizer=build_summarizer(run, model),
         )
         return run_tasks(run.tasks, setup, args.results_dir, datetime.now())
 

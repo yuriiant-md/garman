@@ -6,7 +6,9 @@ from typing import Any
 import pytest
 
 from src.agents.faults import RetryPolicy
+from src.agents.feedback import FeedbackStore, Rating
 from src.agents.limits import AgentConfig, Limits, StopReason
+from src.agents.memory import Summarizer
 from src.agents.profile import FactKey, ProfileStore
 from src.agents.reminders import REMINDERS_FILE, Reminder, ReminderKind
 from src.agents.runner import (
@@ -85,6 +87,13 @@ class Setup:
             tools_for=tools_for,
             contracts_root=self.contracts,
             today=today,
+            summarizer=Summarizer(
+                model=FakeModel(turn("не має викликатися: діалоги задач короткі")),
+                prompt="Стисни розмову.",
+                prompt_version="summary_v1",
+                prices=PRICES,
+                memory=CONFIG.memory,
+            ),
             clock=Clock(),
             sleep=self.sleeps.append,
         )
@@ -125,6 +134,8 @@ def test_a_task_runs_the_agent_on_its_question_and_checks_the_run(
     # Assert
     assert result.passed, result.failures
     assert model.requests[0]["messages"] == [{"role": "user", "content": "Мої договори?"}]
+    # through conversation.ask, as the bot's: an empty profile adds nothing to the prompt
+    assert model.requests[0]["system"] == "Ти помічник фермера."
     traces = read_jsonl(tmp_path / "traces.jsonl", Trace)
     assert [t.thread_id for t in traces] == [result.thread_id]
     assert traces[0].prompt_version == "v1"
@@ -161,6 +172,126 @@ def test_a_fact_remembered_in_a_task_stays_in_that_tasks_own_profile(
         (FactKey.REGION, "Одеська область")
     ]
     assert second.facts(now=now) == ()  # a task never finds the fact of another one
+
+
+# --- earlier sessions: a new conversation each, only the profile and the feedback carry over
+
+
+WAREHOUSE = "Мій склад — у Вознесенську, запам'ятай."
+
+
+def test_a_fact_confirmed_in_an_earlier_session_reaches_the_question_in_a_new_one(
+    setup: Setup, tmp_path: Path
+) -> None:
+    # Arrange
+    remember = ask("remember_fact", "m1", key="warehouse", value="Вознесенськ")
+    model = FakeModel(turn("", remember), turn("Запам'ятав."), turn("Від Вознесенська."))
+    memory = task(
+        Checks(answer_has=(("Вознесенськ",),), tools_forbidden=("remember_fact",)),
+        kind=TaskKind.MEMORY,
+        question="Звідки рахувати доставку?",
+        earlier=[[{"question": WAREHOUSE, "confirm": True}]],
+    )
+
+    # Act
+    result = run_task(memory, setup(model), tmp_path / "ob", tmp_path / "traces.jsonl")
+
+    # Assert
+    assert result.passed, result.failures
+    assert result.questions == 0  # of the question's own request; the earlier yes is checked apart
+    own = model.requests[2]
+    assert own["messages"] == [{"role": "user", "content": "Звідки рахувати доставку?"}]
+    assert "- warehouse: Вознесенськ" in str(own["system"])
+    traces = read_jsonl(tmp_path / "traces.jsonl", Trace)
+    assert len({t.thread_id for t in traces}) == 2  # the earlier turn's thread, then the question's
+
+
+def test_a_correction_of_an_earlier_answer_is_written_and_reaches_the_question(
+    setup: Setup, tmp_path: Path
+) -> None:
+    # Arrange
+    penalty = "Яка пеня за договором own_001?"
+    feedback = {"rating": "bad", "correction": "Рахуй пеню в гривнях."}
+    model = FakeModel(turn("0,1 % за день."), turn("100 грн за день."))
+    corrected = task(
+        kind=TaskKind.FEEDBACK,
+        question=penalty,
+        earlier=[[{"question": penalty, "feedback": feedback}]],
+    )
+
+    # Act
+    result = run_task(corrected, setup(model), tmp_path / "ob", None)
+
+    # Assert
+    assert result.passed, result.failures
+    assert "«Рахуй пеню в гривнях.»" in str(model.requests[1]["system"])
+    assert "Рахуй пеню" not in str(model.requests[0]["system"])  # none before it was given
+    store = FeedbackStore(tmp_path / "ob" / "t01" / PROFILE_NAME, "farmer_a", 180, 5)
+    assert [(f.question, f.rating) for f in store.all()] == [(penalty, Rating.BAD)]
+
+
+def test_the_turns_of_an_earlier_session_share_a_dialogue_the_next_session_does_not(
+    setup: Setup, tmp_path: Path
+) -> None:
+    model = FakeModel(turn("В1"), turn("В2"), turn("В3"), turn("В4"))
+    memory = task(
+        kind=TaskKind.MEMORY,
+        question="П4",
+        earlier=[[{"question": "П1"}, {"question": "П2"}], [{"question": "П3"}]],
+    )
+
+    result = run_task(memory, setup(model), tmp_path / "ob", None)
+
+    assert result.passed, result.failures
+    sent = [r["messages"] for r in model.requests]
+    contents = [[m["content"] for m in messages] for messages in sent]  # type: ignore[attr-defined]
+    assert contents == [["П1"], ["П1", "В1", "П2"], ["П3"], ["П4"]]
+
+
+def test_a_reminder_of_an_earlier_session_is_not_counted_as_the_questions_own(
+    setup: Setup, tmp_path: Path
+) -> None:
+    model = FakeModel(*saving_model().script, turn("Добрий день!"))
+    memory = task(
+        Checks(reminders_written=0),
+        kind=TaskKind.MEMORY,
+        earlier=[[{"question": "Нагадай про оплату own_001.", "confirm": True}]],
+    )
+
+    result = run_task(memory, setup(model), tmp_path / "ob", None)
+
+    assert result.passed, result.failures
+    assert len(reminders(tmp_path / "ob", "t01")) == 1  # written, in the earlier session
+
+
+def test_the_tightened_limits_of_a_task_meet_its_own_question_only(
+    setup: Setup, tmp_path: Path
+) -> None:
+    # two model calls in the earlier turn, over the task's max_steps of 1
+    model = FakeModel(turn("", ask("list_contracts", "c1")), turn("own_001."), turn("Добрий день!"))
+    memory = task(
+        kind=TaskKind.MEMORY, limits={"max_steps": 1}, earlier=[[{"question": "Мої договори?"}]]
+    )
+
+    result = run_task(memory, setup(model), tmp_path / "ob", None)
+
+    assert result.passed, result.failures
+
+
+def test_no_feedback_is_written_on_an_earlier_turn_that_did_not_answer(
+    setup: Setup, tmp_path: Path
+) -> None:
+    model = FakeModel(turn("Пеня 0,1", finish="max_tokens"), turn("Добрий день!"))
+    feedback = {"rating": "bad", "correction": "Рахуй пеню в гривнях."}
+    corrected = task(
+        kind=TaskKind.FEEDBACK, earlier=[[{"question": "Пеня?", "feedback": feedback}]]
+    )
+
+    result = run_task(corrected, setup(model), tmp_path / "ob", None)
+
+    assert "earlier «Пеня?»: stopped as error, expected answered" in result.failures
+    store = FeedbackStore(tmp_path / "ob" / "t01" / PROFILE_NAME, "farmer_a", 180, 5)
+    assert store.all() == ()
 
 
 def test_a_yes_of_the_task_lets_the_reminder_be_written_once(

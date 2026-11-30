@@ -3,8 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from scripts.run_agent_tasks import load_run, main, parse_args, select_tasks
+from scripts.run_agent_tasks import build_summarizer, load_run, main, parse_args, select_tasks
+from src.agents.memory import SUMMARY_PROMPT_PATH
 from src.agents.tasks import Task, TaskKind
+from src.extraction.prompts import load_prompt
+from tests.agent_fixtures import FakeModel, turn
 
 
 def task(task_id: str) -> Task:
@@ -56,6 +59,22 @@ def test_the_run_takes_the_model_prompt_and_prices_of_the_config(tmp_path: Path)
     assert run.prices == (0.1, 0.5)
     assert [t.id for t in run.tasks] == ["t02"]
     assert run.today == date(2026, 11, 25)
+    assert run.summary_prompt == load_prompt(SUMMARY_PROMPT_PATH)
+
+
+def test_the_summarizer_uses_the_runs_model_prices_and_memory_caps(tmp_path: Path) -> None:
+    args = parse_args(["--tasks", str(write_tasks(tmp_path / "tasks.yaml"))])
+    run = load_run(args)
+    model = FakeModel(turn("підсумок"))
+
+    summarizer = build_summarizer(run, model)
+
+    assert summarizer.model is model
+    assert (summarizer.prompt, summarizer.prompt_version) == (
+        run.summary_prompt.text,
+        run.summary_prompt.version,
+    )
+    assert (summarizer.prices, summarizer.memory) == (run.prices, run.config.memory)
 
 
 def test_a_model_that_is_not_an_anthropic_one_is_refused(tmp_path: Path) -> None:

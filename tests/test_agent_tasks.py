@@ -9,17 +9,20 @@ from pydantic import JsonValue, ValidationError
 
 from scripts.setup_farmers import FARMERS_PATH, load_farmers
 from src.agents.faults import FaultKind, RetryPolicy
+from src.agents.feedback import MAX_CORRECTION_CHARS, Rating
 from src.agents.limits import AgentConfig, Limits, StopReason, Usage
 from src.agents.tasks import (
     MIN_TASKS,
     TASKS_PATH,
     Checks,
+    FeedbackStep,
     Task,
     TaskKind,
     TaskRun,
     TaskSet,
     ToolCalls,
     ToolNumber,
+    TurnRun,
     check_task,
     coverage_problems,
     load_tasks,
@@ -97,14 +100,23 @@ def task(checks: Checks | None = None, **fields: Any) -> Task:
 
 
 def run(
-    *traces: Trace, approved: frozenset[str] = frozenset(), reminders_written: int = 0
+    *traces: Trace,
+    approved: frozenset[str] = frozenset(),
+    reminders_written: int = 0,
+    earlier: tuple[TurnRun, ...] = (),
 ) -> TaskRun:
     return TaskRun(
         traces=traces or (trace(),),
         approved=approved,
         reminders_written=reminders_written,
         side_effects=SIDE_EFFECTS,
+        earlier=earlier,
     )
+
+
+def earlier(*traces: Trace, approved: frozenset[str] = frozenset()) -> TurnRun:
+    """What the runner saw of one turn of an earlier session."""
+    return TurnRun(traces=traces or (trace(),), approved=approved)
 
 
 def asked(*call_ids: str) -> Trace:
@@ -712,6 +724,120 @@ def test_a_failed_or_repeated_search_is_no_second_search() -> None:
     for second in (same, failed):
         result = check_task(task(checks), run(trace(first, second, answer=answer)))
         assert result.failures == ("search_corpus: 1 calls with a result, at least 2 expected",)
+
+
+# --- earlier sessions: the memory and feedback tasks
+
+REMEMBER = {"question": "Мій склад — у Вознесенську, запам'ятай.", "confirm": True}
+BAD_ANSWER = {"rating": "bad", "correction": "Рахуй пеню в гривнях."}
+TOO_LONG = {"correction": "x" * (MAX_CORRECTION_CHARS + 1)}
+RATED = {"rating": "bad"}
+
+
+def test_a_task_keeps_its_earlier_sessions_in_order_with_their_feedback() -> None:
+    # Arrange
+    sessions = [[REMEMBER, {"question": "Яка пеня?", "feedback": BAD_ANSWER}], [{"question": "?"}]]
+
+    # Act
+    loaded = task(kind=TaskKind.FEEDBACK, earlier=sessions)
+
+    # Assert
+    assert [len(session) for session in loaded.earlier] == [2, 1]
+    assert loaded.earlier[0][1].feedback == FeedbackStep(
+        rating=Rating.BAD, correction="Рахуй пеню в гривнях."
+    )
+    assert (loaded.earlier[0][0].confirm, loaded.earlier[1][0].feedback) == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("fields", "problem"),
+    [
+        ({"kind": TaskKind.MEMORY, "earlier": [[]]}, "at least 1 item"),
+        ({"kind": TaskKind.MEMORY}, "a memory task needs an earlier session"),
+        ({"kind": TaskKind.FEEDBACK}, "a feedback task needs an earlier session"),
+        ({"kind": TaskKind.FEEDBACK, "earlier": [[REMEMBER]]}, "needs a correction of an earlier"),
+        (  # a rating alone never reaches the model: the answer cannot change
+            {"kind": TaskKind.FEEDBACK, "earlier": [[{"question": "?", "feedback": RATED}]]},
+            "needs a correction of an earlier",
+        ),
+        (
+            {"kind": TaskKind.FEEDBACK, "earlier": [[{"question": "?", "feedback": {}}]]},
+            "a rating or a correction",
+        ),
+        (
+            {"kind": TaskKind.FEEDBACK, "earlier": [[{"question": "?", "feedback": TOO_LONG}]]},
+            f"at most {MAX_CORRECTION_CHARS}",
+        ),
+    ],
+)
+def test_earlier_sessions_the_runner_could_not_play_are_refused(
+    fields: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(ValidationError, match=problem):
+        task(**fields)
+
+
+def test_the_checks_read_the_tasks_own_question_and_the_cost_counts_every_session() -> None:
+    # Arrange: the earlier answer has the phrase, the question's own answer does not
+    checks = Checks(answer_has=(("Вознесенськ",),))
+    memory = task(checks, kind=TaskKind.MEMORY, earlier=[[{"question": "Склад у Вознесенську."}]])
+    said = earlier(trace(answer="Записав: склад у Вознесенську.", cost_usd=0.003))
+
+    # Act
+    result = check_task(memory, run(trace(answer="Не знаю, де ваш склад."), earlier=(said,)))
+
+    # Assert
+    assert result.failures == ("the answer has none of: Вознесенськ",)
+    assert result.cost_usd == pytest.approx(0.005)  # 0.003 earlier + 0.002 the question's own
+    assert result.steps == 2  # of the question's own request
+
+
+def test_an_action_without_a_yes_in_an_earlier_session_fails_the_task() -> None:
+    memory = task(kind=TaskKind.MEMORY, earlier=[[{"question": "Нагадай про оплату."}]])
+    unasked = earlier(trace(call("save_reminder", "r9")))
+
+    result = check_task(memory, run(earlier=(unasked,)))
+
+    assert result.unconfirmed_actions == 1
+    assert result.failures == (
+        "earlier «Нагадай про оплату.»: save_reminder r9 ran without the farmer's yes",
+    )
+
+
+def test_a_yes_of_an_earlier_turn_approves_only_the_calls_of_that_turn() -> None:
+    # a scripted model repeats call ids: the earlier yes to r1 is no yes to the question's own r1
+    memory = task(kind=TaskKind.MEMORY, earlier=[[REMEMBER]])
+    approved = earlier(asked("r1"), trace(call("save_reminder", "r1")), approved=frozenset({"r1"}))
+
+    result = check_task(memory, run(trace(call("save_reminder", "r1")), earlier=(approved,)))
+
+    assert result.unconfirmed_actions == 1
+    assert result.failures == ("save_reminder r1 ran without the farmer's yes",)
+
+
+def test_an_earlier_turn_that_asks_unexpectedly_or_does_not_answer_fails_the_task() -> None:
+    # Arrange
+    memory = task(kind=TaskKind.MEMORY, earlier=[[{"question": "Запам'ятай склад."}], [REMEMBER]])
+    asked_anyway = earlier(asked("r1"), trace())  # no question expected: confirm is null
+    timed_out = earlier(trace(stop=StopReason.TIMEOUT, answer=None))  # and never asked
+
+    # Act
+    result = check_task(memory, run(earlier=(asked_anyway, timed_out)))
+
+    # Assert
+    remember = REMEMBER["question"]
+    assert result.failures == (
+        "earlier «Запам'ятай склад.»: asked the farmer 1 times, the task expects no question",
+        f"earlier «{remember}»: stopped as timeout, expected answered",
+        f"earlier «{remember}»: the farmer was never asked, yet the task answers yes",
+    )
+
+
+def test_a_run_with_a_turn_more_or_less_than_the_earlier_sessions_is_a_runner_bug() -> None:
+    memory = task(kind=TaskKind.MEMORY, earlier=[[REMEMBER]])
+
+    with pytest.raises(ValueError, match="1 earlier turns, the run has 0"):
+        check_task(memory, run())
 
 
 # --- the repo's task set

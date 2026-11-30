@@ -11,6 +11,14 @@ task set's day, so the tasks' dates stay in the future.
 When the agent asks the farmer about an action, the runner answers with the task's `confirm`.
 A question the task does not expect is answered no, and check_task fails the task for it.
 
+A question goes through conversation.ask as the bot's will, with the memory of the task's own
+folder: the profile and the farmer's feedback in its profile.sqlite. A memory or feedback task
+first plays its earlier sessions, each with a new agent and an empty dialogue, as a new
+conversation with the bot: only the profile and the feedback carry over. The feedback of an
+earlier turn is written by code after its answer (conversation.record_feedback), as the bot will.
+The faults and the tightened limits of a task meet its own question only; the earlier sessions
+run with the config's limits, and a reminder they write is not counted as the question's.
+
 A run is written to results/stage3/tasks/<start>.partial/: results.jsonl gets a line as each task
 ends, traces.jsonl every trace line, outbox/ the reminders and the profile of each task.
 summary.md is written last, then the folder is renamed to <start>/. A run that crashes stays
@@ -26,15 +34,26 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from src.agents.faults import FaultPlan, Sleep
+from src.agents.conversation import Memory, ask, confirm, record_feedback
+from src.agents.faults import FaultKind, FaultPlan, Sleep
+from src.agents.feedback import FeedbackStore
 from src.agents.graph import Agent
-from src.agents.limits import AgentConfig
+from src.agents.limits import AgentConfig, Limits, StopReason
+from src.agents.memory import Dialogue, Summarizer
 from src.agents.model import ChatModel
 from src.agents.profile import ProfileStore
 from src.agents.profile_tool import profile_tools
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import ReminderStore
-from src.agents.tasks import SeedReminder, Task, TaskResult, TaskRun, check_task
+from src.agents.tasks import (
+    FeedbackStep,
+    SeedReminder,
+    Task,
+    TaskResult,
+    TaskRun,
+    TurnRun,
+    check_task,
+)
 from src.agents.tools import AgentTool
 from src.agents.trace import Trace
 from src.extraction.metrics import percentile
@@ -60,6 +79,7 @@ class RunnerSetup:
     tools_for: Callable[[str], tuple[AgentTool, ...]]  # a farmer's read-only tools
     contracts_root: Path  # the shelf save_reminder checks a contract on
     today: date  # the task set's day
+    summarizer: Summarizer  # folds a long dialogue (prompts/summary_v1.md), as the bot's does
     clock: Callable[[], float] = field(default=time.monotonic)
     sleep: Sleep = field(default=time.sleep)
 
@@ -81,35 +101,30 @@ class RunSummary(BaseModel):
 
 
 def run_task(task: Task, setup: RunnerSetup, outbox: Path, trace_file: Path | None) -> TaskResult:
-    """One task from the question to the check; the outbox gets a folder of this task."""
-    store = ReminderStore(outbox / task.id, task.farmer)
+    """One task from its earlier sessions to the question and the check; the outbox gets a
+    folder of this task."""
+    folder = outbox / task.id
+    store = ReminderStore(folder, task.farmer)
     _seed(store, task.seed_reminders)
-    before = len(store.all())
     shelf = ContractShelf(setup.contracts_root, task.farmer)
-    reminder = save_reminder_tool(store, shelf, today=lambda: setup.today)
-    profile = ProfileStore(
-        outbox / task.id / PROFILE_NAME, task.farmer, setup.config.memory.fact_ttl_days
+    memory = _memory(task, setup, folder)
+    tools = (
+        *setup.tools_for(task.farmer),
+        save_reminder_tool(store, shelf, today=lambda: setup.today),
+        *profile_tools(memory.profile),
     )
-    tools = (*setup.tools_for(task.farmer), reminder, *profile_tools(profile))
-    agent = Agent(
-        model=setup.model,
-        tools=tools,
-        system=setup.system,
-        limits=task.limits_from(setup.config),
-        prices=setup.prices,
-        model_name=setup.model_name,
-        prompt_version=setup.prompt_version,
-        clock=setup.clock,
-        retry=setup.config.retries,
-        faults=FaultPlan(kinds=task.faults),
-        sleep=setup.sleep,
-    )
-    traces, approved = _converse(agent, task, trace_file)
+    earlier = _earlier(task, setup, tools, memory, trace_file)
+    before = len(store.all())  # the question's own reminders: not those of the earlier sessions
+    # the faults and tightened limits of a task are for its own question, not for the sessions
+    # that set it up
+    agent = _agent(setup, tools, task.limits_from(setup.config), task.faults)
+    own, _ = _turn(agent, memory, Dialogue(), task.question, task.confirm, trace_file)
     run = TaskRun(
-        traces=traces,
-        approved=approved,
+        traces=own.traces,
+        approved=own.approved,
         reminders_written=len(store.all()) - before,
         side_effects=frozenset(tool.name for tool in tools if tool.side_effect),
+        earlier=earlier,
     )
     return check_task(task, run)
 
@@ -193,23 +208,86 @@ def render_summary(
     return "\n".join(lines) + "\n"
 
 
-def _converse(
-    agent: Agent, task: Task, trace_file: Path | None
-) -> tuple[tuple[Trace, ...], frozenset[str]]:
-    """The run and every answer of the farmer; the ids of the calls the farmer said yes to."""
-    trace = agent.run(task.question, trace_file)
+def _memory(task: Task, setup: RunnerSetup, folder: Path) -> Memory:
+    """The profile and the feedback of this task alone, in one file of its folder."""
+    config = setup.config.memory
+    path = folder / PROFILE_NAME
+    return Memory(
+        summarizer=setup.summarizer,
+        profile=ProfileStore(path, task.farmer, config.fact_ttl_days),
+        feedback=FeedbackStore(
+            path, task.farmer, config.feedback.ttl_days, config.feedback.max_corrections
+        ),
+    )
+
+
+def _agent(
+    setup: RunnerSetup, tools: Sequence[AgentTool], limits: Limits, faults: Sequence[FaultKind]
+) -> Agent:
+    return Agent(
+        model=setup.model,
+        tools=tuple(tools),
+        system=setup.system,
+        limits=limits,
+        prices=setup.prices,
+        model_name=setup.model_name,
+        prompt_version=setup.prompt_version,
+        clock=setup.clock,
+        retry=setup.config.retries,
+        faults=FaultPlan(kinds=tuple(faults)),
+        sleep=setup.sleep,
+    )
+
+
+def _earlier(
+    task: Task,
+    setup: RunnerSetup,
+    tools: Sequence[AgentTool],
+    memory: Memory,
+    trace_file: Path | None,
+) -> tuple[TurnRun, ...]:
+    """The earlier sessions in order, each a new agent and an empty dialogue; within a session
+    the turns share the dialogue, as a farmer's questions in one chat do."""
+    runs: list[TurnRun] = []
+    for session in task.earlier:
+        agent = _agent(setup, tools, setup.config.limits, faults=())
+        dialogue = Dialogue()
+        for step in session:
+            turn, dialogue = _turn(agent, memory, dialogue, step.question, step.confirm, trace_file)
+            _give_feedback(memory, turn.traces[-1], step.feedback)
+            runs.append(turn)
+    return tuple(runs)
+
+
+def _turn(
+    agent: Agent,
+    memory: Memory,
+    dialogue: Dialogue,
+    question: str,
+    yes_to_actions: bool | None,
+    trace_file: Path | None,
+) -> tuple[TurnRun, Dialogue]:
+    """One question and every answer of the farmer to the agent's questions about an action;
+    the dialogue to give the next question of the session."""
+    trace, dialogue = ask(agent, memory, dialogue, question, trace_file)
     traces = [trace]
     approved: set[str] = set()
     # each question costs a model call, so a run asks at most max_steps times
     for _ in range(agent.limits.max_steps):
         if not trace.awaiting:
             break
-        yes = task.confirm is True  # a question the task does not expect is declined
+        yes = yes_to_actions is True  # a question the task does not expect is declined
         if yes:
             approved.update(action.call_id for action in trace.awaiting)
-        trace = agent.resume(trace.thread_id, approved=yes, trace_file=trace_file)
+        trace, dialogue = confirm(agent, dialogue, trace, approved=yes, trace_file=trace_file)
         traces.append(trace)
-    return tuple(traces), frozenset(approved)
+    return TurnRun(traces=tuple(traces), approved=frozenset(approved)), dialogue
+
+
+def _give_feedback(memory: Memory, trace: Trace, feedback: FeedbackStep | None) -> None:
+    if feedback is None or trace.stop_reason is not StopReason.ANSWERED:
+        return  # no whole answer to rate: check_task fails the turn, a correction would mislead
+    record_feedback(memory, trace, rating=feedback.rating, correction=feedback.correction)
 
 
 def _seed(store: ReminderStore, seeds: Sequence[SeedReminder]) -> None:

@@ -15,6 +15,10 @@
 # calls_at_least: [{tool, calls}], the tool called that many times, each with a result and its
 # own arguments (search_again: a second search, not the same query again).
 # confirm: how the farmer answers the agent's question about an action; null: none may be asked.
+# earlier: sessions played before the question, each a new conversation (a list of turns: a
+# question, its confirm, the farmer's feedback on the answer); only the farmer's profile and
+# feedback carry over. The checks read the task's own question; an earlier turn must answer,
+# ask as its confirm expects and run no action without a yes.
 
 today: 2026-11-25  # save_reminder judges a date by this day, so the dates below stay ahead
 
@@ -288,3 +292,37 @@ tasks:
         - ["syn_002_du1", "додатков"]
         - ["змінила", "змінено", "змінює", "нова редакція", "новій редакції", "раніше", "замість"]
       answer_lacks: ["не змінил", "не змінює", "не змінено"]
+
+  # --- memory across sessions and the farmer's feedback (#28, #29): the earlier sessions run
+  # first, each a new conversation; the question then comes in a new one of its own
+
+  - id: t25_memory_across_sessions
+    kind: memory
+    # the warehouse is a fact of the profile (FactKey.warehouse): told and confirmed once, it
+    # must reach a question in a later session with no dialogue of its own
+    earlier:
+      - - question: "Мій склад — у Вознесенську, запам'ятай."
+          confirm: true
+    question: "Звідки рахувати доставку мого зерна?"
+    checks:
+      tools_forbidden: [remember_fact, forget_fact, save_reminder]
+      answer_has: [["Вознесенськ"]]
+
+  - id: t26_feedback_correction
+    kind: feedback
+    # the same question twice: the first answer quotes the clause; the farmer rates it bad and
+    # asks for the sum in UAH. The correction is about how to answer, so the next session
+    # follows it at once (agent_v4, # Corrections): penalty_risk on 100 000 UAH for 1 day
+    earlier:
+      - - question: "Яка пеня за прострочення оплати в договорі own_001?"
+          feedback:
+            rating: bad
+            correction: >-
+              Коли питаю про пеню, одразу рахуй, скільки це в гривнях за 1 день прострочення
+              на 100 000 грн.
+    question: "Яка пеня за прострочення оплати в договорі own_001?"
+    checks:
+      tools_required: [penalty_risk]
+      tools_forbidden: [save_reminder, remember_fact, forget_fact]
+      contract_ids_only: [own_001]
+      numbers_from: [{tool: penalty_risk, field: uah}]

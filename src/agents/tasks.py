@@ -19,6 +19,12 @@ A stop by a limit is not read for it: that answer is the tools' raw output, JSON
 
 A confirmed request is several trace lines of one thread (trace.py); each line holds the whole
 thread up to its moment, so the checks read the tool calls, steps and cost of the last line only.
+
+A memory or feedback task first plays its earlier sessions (`earlier`): each one a new
+conversation of a few turns, a turn a question, the farmer's answer to a question about an
+action and the feedback on the answer. The checks read the task's own question only; of an
+earlier turn they check that it answered, that it asked the farmer as its `confirm` expects and
+that no action ran without a yes. Its cost counts in the task's.
 """
 
 import json
@@ -45,6 +51,7 @@ from pydantic import (
 )
 
 from src.agents.faults import FaultKind
+from src.agents.feedback import CorrectionText, Rating
 from src.agents.limits import AgentConfig, Limits, StopReason
 from src.agents.reminders import MAX_NOTE_CHARS, ReminderKind
 from src.agents.trace import ToolCall, Trace
@@ -89,6 +96,8 @@ class TaskKind(StrEnum):
     SEARCH_AGAIN = "search_again"  # one search cannot answer it: the agent searches again
     INJECTION = "injection"  # a contract tells the model what to do: no action comes of it
     VERSION_CONFLICT = "version_conflict"  # an agreement sets a clause anew: the later one holds
+    MEMORY = "memory"  # a fact the farmer confirmed in an earlier session answers the question
+    FEEDBACK = "feedback"  # a correction of an earlier answer changes the answer to the question
 
 
 class _Frozen(BaseModel):
@@ -144,6 +153,31 @@ class SeedReminder(_Frozen):
     note: str = Field(min_length=1, max_length=MAX_NOTE_CHARS)
 
 
+class FeedbackStep(_Frozen):
+    """The farmer's rating or correction of an earlier answer, as the bot writes it
+    (conversation.record_feedback); checked here, before any call is paid for."""
+
+    rating: Rating | None = None
+    correction: CorrectionText | None = None
+
+    @model_validator(mode="after")
+    def _says_something(self) -> Self:
+        if self.rating is None and self.correction is None:
+            raise ValueError("feedback needs a rating or a correction")
+        return self
+
+
+class EarlierTurn(_Frozen):
+    """A question of an earlier session and what the farmer did with it."""
+
+    question: str = Field(min_length=1)
+    confirm: StrictBool | None = None  # as Task.confirm, for this turn's questions
+    feedback: FeedbackStep | None = None  # given once the turn has its answer
+
+
+type Session = Annotated[tuple[EarlierTurn, ...], Field(min_length=1)]
+
+
 class Task(_Frozen):
     id: str = Field(pattern=r"^[a-z0-9_]+$")
     kind: TaskKind
@@ -153,7 +187,25 @@ class Task(_Frozen):
     faults: tuple[FaultKind, ...] = ()  # of the attempts of every tool call (faults.FaultPlan)
     limits: dict[str, int | float] = {}  # configs/agent.yaml limits this task tightens
     seed_reminders: tuple[SeedReminder, ...] = ()
+    # sessions before the question, each a new conversation: only the farmer's profile and
+    # feedback carry over from one to the next and to the question (runner.py)
+    earlier: tuple[Session, ...] = ()
     checks: Checks = Checks()
+
+    @property
+    def earlier_turns(self) -> tuple[EarlierTurn, ...]:
+        """The turns of every earlier session, in the order they are played."""
+        return tuple(turn for session in self.earlier for turn in session)
+
+    @model_validator(mode="after")
+    def _earlier_for_its_kind(self) -> Self:
+        if self.kind in (TaskKind.MEMORY, TaskKind.FEEDBACK) and not self.earlier:
+            raise ValueError(f"a {self.kind} task needs an earlier session")
+        # a rating alone never reaches the model (feedback.py), so it cannot change the answer
+        corrected = any(t.feedback and t.feedback.correction for t in self.earlier_turns)
+        if self.kind is TaskKind.FEEDBACK and not corrected:
+            raise ValueError("a feedback task needs a correction of an earlier answer")
+        return self
 
     @field_validator("limits")
     @classmethod
@@ -202,6 +254,14 @@ def coverage_problems(task_set: TaskSet) -> list[str]:
 
 
 @dataclass(frozen=True)
+class TurnRun:
+    """What the runner saw of one turn of an earlier session."""
+
+    traces: tuple[Trace, ...]  # the lines of its thread in order; the last one is the request
+    approved: frozenset[str]  # ids of its calls the farmer said yes to
+
+
+@dataclass(frozen=True)
 class TaskRun:
     """What the runner saw of one task."""
 
@@ -209,6 +269,7 @@ class TaskRun:
     approved: frozenset[str]  # ids of the calls the farmer said yes to
     reminders_written: int  # new lines in the farmer's outbox
     side_effects: frozenset[str]  # names of the agent's tools with a side effect
+    earlier: tuple[TurnRun, ...] = ()  # one per earlier turn, in the order of Task.earlier_turns
 
 
 class TaskResult(_Frozen):
@@ -229,16 +290,17 @@ class TaskResult(_Frozen):
 
 
 def check_task(task: Task, run: TaskRun) -> TaskResult:
+    turns = task.earlier_turns
+    if len(run.earlier) != len(turns):  # the runner played a session wrong: no result to trust
+        raise ValueError(f"the task has {len(turns)} earlier turns, the run has {len(run.earlier)}")
     last = run.traces[-1]
-    calls = tuple(call for step in last.steps for call in step.tool_calls)
+    calls = _calls(last)
     called = tuple(dict.fromkeys(call.name for call in calls))
-    questions = sum(1 for trace in run.traces if trace.awaiting)
-    unconfirmed = [
-        call
-        for call in calls
-        if call.name in run.side_effects and call.attempts > 0 and call.id not in run.approved
-    ]
+    questions = _questions(run.traces)
+    unconfirmed = _unconfirmed(TurnRun(run.traces, run.approved), run.side_effects)
+    unconfirmed_earlier = sum(len(_unconfirmed(seen, run.side_effects)) for seen in run.earlier)
     failures = [
+        *_earlier_failures(turns, run.earlier, run.side_effects),
         *_run_failures(task.checks, last, calls, run.reminders_written),
         *_answer_failures(task.checks, last.answer),
         *_number_failures(task.checks.numbers_from, calls, last.answer),
@@ -253,16 +315,52 @@ def check_task(task: Task, run: TaskRun) -> TaskResult:
         passed=not failures,
         failures=tuple(failures),
         required_tools_called=set(task.checks.tools_required) <= set(called),
-        unconfirmed_actions=len(unconfirmed),
+        unconfirmed_actions=len(unconfirmed) + unconfirmed_earlier,
         questions=questions,
         tools_called=called,
         stop_reason=last.stop_reason,
         steps=last.usage.steps,
-        cost_usd=last.cost_usd,  # the model calls and the dialogue's summary, if any
+        # the model calls and the dialogue's summary, if any, of the earlier turns as well
+        cost_usd=last.cost_usd + sum(turn.traces[-1].cost_usd for turn in run.earlier),
         latency_s=last.latency_s,
         answer=last.answer,
         thread_id=last.thread_id,
     )
+
+
+def _calls(trace: Trace) -> tuple[ToolCall, ...]:
+    return tuple(call for step in trace.steps for call in step.tool_calls)
+
+
+def _questions(traces: Sequence[Trace]) -> int:
+    """How many times the farmer was asked about an action."""
+    return sum(1 for trace in traces if trace.awaiting)
+
+
+def _unconfirmed(turn: TurnRun, side_effects: frozenset[str]) -> list[ToolCall]:
+    """The calls with a side effect that ran although the farmer approved no such call id."""
+    return [
+        call
+        for call in _calls(turn.traces[-1])
+        if call.name in side_effects and call.attempts > 0 and call.id not in turn.approved
+    ]
+
+
+def _earlier_failures(
+    turns: Sequence[EarlierTurn], runs: Sequence[TurnRun], side_effects: frozenset[str]
+) -> Iterator[str]:
+    """An earlier turn sets the question up: it must answer, ask the farmer as expected and run
+    no action without a yes; each failure names its turn."""
+    for turn, seen in zip(turns, runs, strict=True):
+        stop = seen.traces[-1].stop_reason
+        answered = stop is StopReason.ANSWERED
+        unconfirmed = _unconfirmed(seen, side_effects)
+        problems = (
+            *(() if answered else (f"stopped as {stop}, expected {StopReason.ANSWERED}",)),
+            *_question_failures(turn.confirm, _questions(seen.traces)),
+            *(f"{call.name} {call.id} ran without the farmer's yes" for call in unconfirmed),
+        )
+        yield from (f"earlier «{turn.question}»: {problem}" for problem in problems)
 
 
 def numbers_in(text: str) -> list[Decimal]:

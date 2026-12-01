@@ -67,5 +67,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: judge
-          path: results/stage2/answers/*/judge.*
+          path: |
+            results/stage2/answers/*/judge.*
+            results/stage2/answers/*/judge_sample.*
           if-no-files-found: warn

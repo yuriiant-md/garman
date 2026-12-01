@@ -4,7 +4,9 @@ Each question is searched (the question's contract, the laws and the decisions a
 Claude answers from what was found; with nothing over the threshold the answer is «немає» and
 the model is not asked (src/rag/answerer.py). The answers and the report go to a new folder
 results/stage2/answers/<time>/: answers.jsonl, one question and its RagResult per line, and
-report.md with the summary, every question and every answer to read.
+report.md with the summary, every question and every answer to read. A trial (--ids, or a prompt
+other than the config's) goes to results/stage2/answers/trials/<time>/ instead, so that
+score_answers and judge_answers, which take the newest run, never take a trial for the run.
 
 Paid: Claude Haiku 5.5, about $0.01 for 20 questions. Qdrant must be running with a fresh index:
     caffeinate -i uv run --env-file .env python -m scripts.ask_rag
@@ -51,9 +53,11 @@ from src.rag.documents import read_jsonl
 from src.rag.embedding import bge_m3
 from src.rag.index import StaleIndexError, index_stamp
 from src.rag.search import RERANKER_NAME, Searcher, bge_reranker
+from src.rag.sources import DocType
 
 API_KEY = "ANTHROPIC_API_KEY"
 RESULTS_DIR = Path("results/stage2/answers")
+TRIALS_DIR = "trials"  # under RESULTS_DIR: runs of some questions or of another prompt
 RUN_STAMP_FORMAT = "%Y-%m-%dT%H-%M-%S"  # as stage 1: no colons in folder names
 REPORT_NAME = "report.md"
 ANSWERS_NAME = "answers.jsonl"
@@ -86,6 +90,7 @@ class RunSetup:
     price_input: float
     price_output: float
     questions: tuple[AnswerQuestion, ...]
+    chunks: tuple[Chunk, ...]  # what the index must hold
 
 
 def select_questions(
@@ -100,6 +105,16 @@ def select_questions(
     if unknown := sorted(wanted - {question.id for question in questions}):
         raise ValueError(f"no such questions: {', '.join(unknown)}")
     return tuple(question for question in questions if question.id in wanted)
+
+
+def unknown_contracts(
+    questions: Sequence[AnswerQuestion], chunks: Sequence[Chunk]
+) -> tuple[str, ...]:
+    """Contracts the questions name that have no chunk: asking about one stops the run halfway,
+    and the answers paid for before it are lost."""
+    indexed = {chunk.doc_id for chunk in chunks if chunk.doc_type is DocType.CONTRACT}
+    named = {question.contract_id for question in questions if question.contract_id is not None}
+    return tuple(sorted(named - indexed))
 
 
 def run_questions(answerer: Asks, questions: Sequence[AnswerQuestion]) -> list[AnswerRecord]:
@@ -249,20 +264,33 @@ def prompt_path(args: argparse.Namespace, configured: Path) -> Path:
     return args.prompt or configured
 
 
+def run_folder_root(args: argparse.Namespace, configured: Path) -> Path:
+    """Where the run's folder goes: a run of some questions or of another prompt than the
+    config's is a trial, kept in trials/ one level deeper than the newest run is looked for."""
+    another_prompt = prompt_path(args, configured).resolve() != configured.resolve()
+    trial = args.ids is not None or another_prompt
+    return args.results_dir / TRIALS_DIR if trial else args.results_dir
+
+
 def load_setup(args: argparse.Namespace) -> RunSetup:
     config = load_answer_config(args.config)
     if model_provider(config.model) != ANTHROPIC:
         raise ValueError(f"{args.config}: model {config.model} is not an anthropic model")
     price_input, price_output = load_prices(section=config.model)
+    questions = select_questions(
+        load_answer_questions(args.questions, args.search_questions), args.ids
+    )
+    chunks = read_jsonl(args.chunks, Chunk)
+    if unknown := unknown_contracts(questions, chunks):
+        raise ValueError(f"no contract {', '.join(unknown)} in {args.chunks}")
     return RunSetup(
         config=config,
         prompt=load_prompt(prompt_path(args, config.prompt)),
         model=load_anthropic_config(section=config.model),
         price_input=price_input,
         price_output=price_output,
-        questions=select_questions(
-            load_answer_questions(args.questions, args.search_questions), args.ids
-        ),
+        questions=questions,
+        chunks=chunks,
     )
 
 
@@ -283,13 +311,11 @@ def main(argv: list[str] | None = None) -> int:
     client = reachable_client(args.qdrant_url)
     if client is None:
         return 1
-    chunks = read_jsonl(args.chunks, Chunk)
     print("loading bge-m3 and the reranker …", flush=True)
     embedder = bge_m3()
+    stamp = index_stamp(setup.chunks, embedder)
     try:
-        searcher = Searcher(
-            client, STRUCTURAL_COLLECTION, embedder, index_stamp(chunks, embedder), bge_reranker()
-        )
+        searcher = Searcher(client, STRUCTURAL_COLLECTION, embedder, stamp, bge_reranker())
     except StaleIndexError as error:
         print(error, file=sys.stderr)
         return 1
@@ -304,7 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     header = report_header(
         setup.config, setup.prompt, setup.model.model, started, len(setup.questions)
     )
-    run_dir = write_run(args.results_dir, started, render_report(records, summary, header), records)
+    root = run_folder_root(args, setup.config.prompt)
+    run_dir = write_run(root, started, render_report(records, summary, header), records)
     print(f"{summary.matched} of {summary.questions} as expected · ${summary.cost_usd:.4f}")
     print(f"report: {run_dir / REPORT_NAME}")
     return 0

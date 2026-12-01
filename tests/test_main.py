@@ -124,7 +124,7 @@ def test_models_option_runs_only_the_chosen_models(monkeypatch, tmp_path):
     assert [(option(argv, "--model"), option(argv, "--sampling")) for argv in runs] == [
         ("haiku-5.5", "default"), ("haiku-5.5", "default")
     ]
-    assert {Path(option(argv, "--prompt")).stem for argv in runs} == {"extract_v1", "extract_v2"}
+    assert {Path(option(argv, "--prompt")).stem for argv in runs} == {"extract_v2", "extract_v3"}
 
 
 def test_make_metrics_reads_the_folder_that_make_run_writes():

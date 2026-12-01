@@ -1,0 +1,8 @@
+# The farmer's own details (#7) for the synthetic contracts of farmer_c: SYNTHETIC, no real farm.
+# The contracts server masks each spelling first, under a tag of its own ([ГОСПОДАРСТВО], ...),
+# and the bot puts the first spelling back into the answer the farmer reads.
+# A real farmer's identity.yaml lives only in data/raw/farmers/<farmer_id>/ and never goes to git.
+farm: ["ФГ «Зелений Гай»"]
+code: ["12345678"]
+director: ["Коваленко П. І."]
+address: ["с. Зелене, вул. Польова, 1"]

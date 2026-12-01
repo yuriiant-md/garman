@@ -1,7 +1,8 @@
 """Judge a saved run of the stage 2 answers with the LLM judge: paid, needs ANTHROPIC_API_KEY.
 
 Reads answers.jsonl of a run of scripts/ask_rag.py, asks the judge of configs/judge.yaml two
-checks of every answer (src/rag/judge.py) and writes judge.jsonl and judge.md next to it.
+checks of every answer (src/rag/judge.py) and writes judge.jsonl and judge.md next to it;
+--limit writes judge_sample.jsonl and judge_sample.md, so a sample never replaces them.
 - correct: of the questions that expect an answer, those whose answer reaches the reference's
   conclusion with the right citation and numbers. One left unanswered is wrong and costs nothing;
   the questions that expect «немає» are left to scripts/score_answers.py, which checks them free.
@@ -61,6 +62,9 @@ from src.rag.judge import (
 
 JUDGEMENTS_NAME = "judge.jsonl"
 JUDGE_MD_NAME = "judge.md"
+# --limit writes these: a sample never replaces the judgements calibrate_judge reads
+SAMPLE_JUDGEMENTS_NAME = "judge_sample.jsonl"
+SAMPLE_JUDGE_MD_NAME = "judge_sample.md"
 
 
 class Judging(Protocol):
@@ -282,6 +286,13 @@ def load_pairs(args: argparse.Namespace, run_dir: Path) -> list[tuple[AnswerQues
     return pairs
 
 
+def output_paths(run_dir: Path, limit: int | None) -> tuple[Path, Path]:
+    """judge.jsonl and judge.md of the whole run; their sample twins for a --limit run."""
+    if limit:
+        return run_dir / SAMPLE_JUDGEMENTS_NAME, run_dir / SAMPLE_JUDGE_MD_NAME
+    return run_dir / JUDGEMENTS_NAME, run_dir / JUDGE_MD_NAME
+
+
 def _real_judge(config: JudgeConfig, correct: Prompt, faithful: Prompt) -> Judging:
     return Judge(config.model, correct, faithful)
 
@@ -317,9 +328,10 @@ def main(argv: list[str] | None = None, make_judge: MakeJudge = _real_judge) -> 
         row = _question_row(records[-1])
         print(f"{n}/{len(pairs)} {question.id}: correct {row[1]} · faithful {row[5]}")
     judged = Judged(run_dir, config, prompts, args.limit, tuple(records))
+    jsonl_path, md_path = output_paths(run_dir, args.limit)
     lines = "".join(f"{record.model_dump_json()}\n" for record in records)
-    (run_dir / JUDGEMENTS_NAME).write_text(lines, encoding="utf-8")
-    (run_dir / JUDGE_MD_NAME).write_text(render_judge(judged), encoding="utf-8")
+    jsonl_path.write_text(lines, encoding="utf-8")
+    md_path.write_text(render_judge(judged), encoding="utf-8")
     card = judged.card
     print(f"correct {_ratio(card.correct)} · faithful {_ratio(card.faithful)} · "
           f"not judged {card.not_judged} · ${run_cost(records, config.model):.4f}")
@@ -327,7 +339,7 @@ def main(argv: list[str] | None = None, make_judge: MakeJudge = _real_judge) -> 
         print(f"{MARKS[gate.passed]} {gate.name}: {gate.measured:.2f} (limit {gate.limit:g})")
     if judged.limit:
         print(f"a sample of {judged.limit}: thresholds not checked")
-    print(f"judgements: {run_dir / JUDGE_MD_NAME}")
+    print(f"judgements: {md_path}")
     return 0 if all(gate.passed for gate in judged.gates) else 1
 
 

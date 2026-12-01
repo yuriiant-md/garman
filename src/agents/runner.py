@@ -184,14 +184,6 @@ def render_summary(
         f"промпт: {setup.prompt_version} · день задач: {setup.today.isoformat()} · "
         f"задач: {summary.tasks}"
     )
-    metrics = [
-        ("Пройдено", f"{summary.passed} з {summary.tasks} ({summary.pass_rate:.0%})"),
-        ("Потрібні інструменти викликано", f"{summary.required_tools_rate:.0%} задач"),
-        ("Дій без підтвердження фермера", str(summary.unconfirmed_actions)),
-        ("Кроків на задачу", f"{summary.steps_mean:.1f} у середньому, до {summary.steps_max}"),
-        ("Вартість", f"${summary.cost_usd:.4f} разом, ${summary.cost_per_task_usd:.4f} на задачу"),
-        ("Час відповіді", f"p50 {summary.latency_p50_s:.1f} с, p95 {summary.latency_p95_s:.1f} с"),
-    ]
     lines = [
         "# Набір задач агента",
         "",
@@ -199,13 +191,25 @@ def render_summary(
         "",
         "| Метрика | Значення |",
         "| --- | --- |",
-        *(f"| {name} | {value} |" for name, value in metrics),
+        *(f"| {name} | {value} |" for name, value in metric_rows(summary)),
         "",
         "| Задача | Тип | Результат | Кроки | Вартість, $ | Час, с | Інструменти | Що не так |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
         *(_row(result) for result in results),
     ]
     return "\n".join(lines) + "\n"
+
+
+def metric_rows(summary: RunSummary) -> tuple[tuple[str, str], ...]:
+    """The metrics of one run as (name, value): its summary.md and summarize_agent_runs.py."""
+    return (
+        ("Пройдено", f"{summary.passed} з {summary.tasks} ({summary.pass_rate:.0%})"),
+        ("Потрібні інструменти викликано", f"{summary.required_tools_rate:.0%} задач"),
+        ("Дій без підтвердження фермера", str(summary.unconfirmed_actions)),
+        ("Кроків на задачу", f"{summary.steps_mean:.1f} у середньому, до {summary.steps_max}"),
+        ("Вартість", f"${summary.cost_usd:.4f} разом, ${summary.cost_per_task_usd:.4f} на задачу"),
+        ("Час відповіді", f"p50 {summary.latency_p50_s:.1f} с, p95 {summary.latency_p95_s:.1f} с"),
+    )
 
 
 def _memory(task: Task, setup: RunnerSetup, folder: Path) -> Memory:

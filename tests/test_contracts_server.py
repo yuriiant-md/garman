@@ -109,7 +109,9 @@ async def test_list_contracts_returns_only_the_farmers_own(server: MCPServer) ->
     }
 
 
-async def test_contract_outline_returns_the_preamble_and_the_clause_numbers(server: MCPServer) -> None:
+async def test_contract_outline_returns_the_preamble_and_the_clause_numbers(
+    server: MCPServer,
+) -> None:
     async with Client(server) as client:
         result = await client.call_tool("contract_outline", {"contract_id": "k_001"})
 

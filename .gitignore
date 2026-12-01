@@ -25,6 +25,10 @@ results/**/*.partial
 # The judge on a sample (judge_answers --limit): a check that it works, never committed
 results/**/judge_sample.*
 
+# A task run's own outbox (reminders, profile, feedback of each task): working files of the run,
+# its results.jsonl, summary.md and traces.jsonl hold what it did
+results/stage3/tasks/*/outbox/
+
 # Quick checks (make smoke): throwaway, never committed
 results/smoke/
 

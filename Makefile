@@ -1,4 +1,5 @@
-# Commands of stage 1 (install … metrics), 2 (qdrant … ask) and 3 (farmers, agent); see README.md.
+# Commands of stage 1 (install … metrics), 2 (qdrant … ask) and 3 (farmers, agent, agent-demo);
+# see README.md.
 ENV_FILE := $(if $(wildcard .env),--env-file .env,)
 # Print each line at once even when the output goes through a pipe (`make run | tee run.log`).
 export PYTHONUNBUFFERED := 1
@@ -7,7 +8,7 @@ KEEP_AWAKE := $(if $(shell command -v caffeinate),caffeinate -i,)
 QDRANT_READY_URL := http://127.0.0.1:6333/readyz
 QDRANT_WAIT_TRIES := 30
 
-.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent
+.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo
 
 install:
 	uv sync
@@ -59,8 +60,19 @@ farmers:
 	uv run python -m scripts.render_contracts
 	uv run python -m scripts.setup_farmers
 
-# Stage 3, paid (about $0.003 a task on Haiku 5.5): the agent's task set on the real model,
-# every tool real. A few tasks: make agent IDS=t01,t11
+# Stage 3, paid (about $0.005 a task on Haiku 5.5, $0.14 the set): the agent's task set on the
+# real model, every tool real. A few tasks, by their full ids (configs/agent_tasks.yaml):
+#   make agent IDS=t01_contracts,t12_other_farmers_contract
 agent: qdrant farmers
 	$(KEEP_AWAKE) uv run python -m scripts.index_rag
 	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.run_agent_tasks $(if $(IDS),--ids $(IDS),)
+
+# Stage 3 on a fresh clone, paid (about $0.03): three tasks of farmer_c, whose contracts are
+# synthetic and in git. make agent needs the author's PDFs in data/raw/, which git never holds.
+DEMO_FARMER := farmer_c
+DEMO_TASKS := t23_injection,t24_amendment,t27_compare_deals
+agent-demo: qdrant
+	uv run python -m scripts.render_contracts
+	uv run python -m scripts.setup_farmers --only $(DEMO_FARMER)
+	$(KEEP_AWAKE) uv run python -m scripts.index_rag
+	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.run_agent_tasks --ids $(DEMO_TASKS)

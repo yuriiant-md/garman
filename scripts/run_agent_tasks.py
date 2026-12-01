@@ -1,14 +1,16 @@
 """Stage 3, paid: the agent's task set on the real model, every tool real.
 
     make agent                      # the whole set: Qdrant, the farmers' contracts, then this
-    make agent IDS=t01,t11          # a few tasks
+    make agent IDS=t01_contracts,t11_missing_clause     # a few tasks, by their full ids
+    make agent-demo                 # a fresh clone: three tasks of farmer_c (synthetic, in git)
 
 The agent gets what the bot will give it: the MCP servers `contracts` and `calculators` started
 for the task's farmer (data/raw/farmers/, laid out by scripts/setup_farmers.py), search_corpus
 over the stage 2 index, save_reminder and the profile tools (runner.py). The model, the limits
 and the retries are those of configs/agent.yaml; the prompt is prompts/agent_v4.md with the
 servers' instructions; a dialogue over its cap is summarized with prompts/summary_v1.md.
-The run goes to results/stage3/tasks/<start>/ (runner.py); about $0.003 a task on Haiku 5.5.
+The run goes to results/stage3/tasks/<start>/ (runner.py); about $0.005 a task on Haiku 5.5,
+$0.14 the set.
 """
 
 import argparse
@@ -79,7 +81,10 @@ def select_tasks(tasks: Sequence[Task], ids: str | None) -> tuple[Task, ...]:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--ids", help="comma-separated task ids, e.g. t01,t11; all by default")
+    parser.add_argument(
+        "--ids",
+        help="comma-separated full task ids, e.g. t01_contracts,t11_missing_clause; all by default",
+    )
     parser.add_argument("--model", help="a section of configs/models.yaml; the config's by default")
     parser.add_argument("--tasks", type=Path, default=TASKS_PATH)
     parser.add_argument("--config", type=Path, default=AGENT_CONFIG_PATH)

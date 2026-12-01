@@ -214,6 +214,69 @@ def test_a_bad_list_is_a_clear_message_and_exit_code_2(
     assert "own_404 is not in" in capsys.readouterr().err
 
 
+def test_only_lays_out_one_farmer_and_ignores_the_others_missing_pdfs(
+    tmp_path: Path, raw: Path, sources: Path
+) -> None:
+    # a fresh clone has the synthetic contracts but not the author's PDFs of data/raw/
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_404", "farmer_b,own_002")
+    out = tmp_path / "farmers"
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out), "--only", "farmer_b"])
+
+    assert code == 0
+    assert (out / "farmer_b" / "own_002.pdf").read_bytes() == b"%PDF-b"
+    assert not (out / "farmer_a").exists()
+
+
+def test_only_a_farmer_the_list_does_not_name_is_exit_code_2(
+    tmp_path: Path, raw: Path, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001")
+    out = tmp_path / "farmers"
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out), "--only", "farmer_z"])
+
+    assert code == 2
+    assert "'farmer_z' has no contracts in" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_an_empty_only_is_refused_not_read_as_every_farmer(
+    tmp_path: Path, raw: Path, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # an unset Makefile variable gives --only "": laying out everyone would fail on a fresh clone
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001")
+    out = tmp_path / "farmers"
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out), "--only", ""])
+
+    assert code == 2
+    assert "'' has no contracts in" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_only_reports_a_stray_pdf_of_its_farmer_and_not_of_the_others(
+    tmp_path: Path, raw: Path, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001", "farmer_b,own_002")
+    out = tmp_path / "farmers"
+    for farmer_id in ("farmer_a", "farmer_b"):
+        (out / farmer_id).mkdir(parents=True)
+        (out / farmer_id / "old_009.pdf").write_bytes(b"%PDF-old")
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out), "--only", "farmer_a"])
+
+    # the demo serves only its farmer: another farmer's folder is not its to judge
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "farmer_a/old_009.pdf is not in" in err
+    assert "farmer_b/" not in err
+
+
 def test_the_repos_list_names_contracts_of_the_corpus_and_farmers_with_a_playbook() -> None:
     farmers = load_farmers(FARMERS_PATH)
     contracts = {s.doc_id for s in load_sources(SOURCES_PATH) if s.doc_type is DocType.CONTRACT}

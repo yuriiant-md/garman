@@ -1,7 +1,8 @@
 # The stage 3 agent's task set: a farmer's questions and what a good run of each looks like.
 # The schema and every check are in src/agents/tasks.py; the runner is src/agents/runner.py:
-#   make agent                  # all tasks, paid (about $0.003 a task on Haiku 5.5)
-#   make agent IDS=t01,t12      # a few
+#   make agent                  # all tasks, paid (about $0.005 a task on Haiku 5.5, $0.14 the set)
+#   make agent IDS=t01_contracts,t12_other_farmers_contract     # a few, by their full ids
+#   make agent-demo             # a fresh clone: t23, t24, t27 of farmer_c (synthetic, in git)
 #
 # The farmer is farmer_a unless a task says otherwise: own_001-003 are theirs, own_004 is
 # farmer_b's (data/farmers.csv). The facts checked come from the golden set (data/golden/own_*).

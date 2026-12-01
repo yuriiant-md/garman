@@ -1,6 +1,7 @@
 """Lay out the farmers' contracts for the MCP server `contracts` (stage 3) from data/farmers.csv.
 
     uv run python -m scripts.setup_farmers
+    uv run python -m scripts.setup_farmers --only farmer_c   # a fresh clone: synthetic only
 
 Each row of data/farmers.csv gives a contract of the stage 2 corpus (data/rag_sources.csv) to a
 farmer. The PDF is copied, not linked, to data/raw/farmers/<farmer_id>/<contract_id>.pdf: the
@@ -70,6 +71,16 @@ def load_farmers(path: Path) -> tuple[FarmerContract, ...]:
                 f"{path}: {contract.contract_id} is listed for {owner} and {contract.farmer_id}"
             )
     return contracts
+
+
+def contracts_of(
+    contracts: Sequence[FarmerContract], farmer_id: str, path: Path
+) -> tuple[FarmerContract, ...]:
+    """The contracts of one farmer of the list; a farmer it does not name is an error."""
+    chosen = tuple(contract for contract in contracts if contract.farmer_id == farmer_id)
+    if not chosen:
+        raise ValueError(f"{farmer_id!r} has no contracts in {path}")
+    return chosen
 
 
 def lay_out(
@@ -174,6 +185,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--sources", type=Path, default=SOURCES_PATH)
     parser.add_argument("--raw-root", type=Path, default=RAW_ROOT)
     parser.add_argument("--out", type=Path, default=DEFAULT_CONTRACTS_DIR)
+    parser.add_argument(
+        "--only",
+        metavar="FARMER_ID",
+        help="lay out this farmer alone (make agent-demo: farmer_c, synthetic, in git)",
+    )
     return parser.parse_args(argv)
 
 
@@ -181,6 +197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         contracts = load_farmers(args.farmers)
+        if args.only is not None:
+            contracts = contracts_of(contracts, args.only, args.farmers)
         copied = lay_out(contracts, load_sources(args.sources), args.raw_root, args.out)
     except (OSError, ValueError) as error:
         print(f"cannot lay out the contracts: {error}", file=sys.stderr)

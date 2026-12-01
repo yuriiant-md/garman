@@ -9,6 +9,7 @@ from src.documents import contract
 from src.documents.masking import FarmerIdentity
 from src.servers import contract_access
 from src.servers.contract_access import (
+    PREAMBLE_CHARS,
     PREVIEW_CHARS,
     AccessDenied,
     Clause,
@@ -262,17 +263,50 @@ def test_require_refuses_a_contract_id_that_could_be_a_path(shelf: ContractShelf
 def test_the_outline_lists_numbered_clauses_with_their_section_and_a_preview(
     shelf: ContractShelf,
 ) -> None:
-    outline = shelf.outline("k_001")
+    clauses = shelf.outline("k_001").clauses
 
-    assert [(item.number, item.section) for item in outline] == [
+    assert [(item.number, item.section) for item in clauses] == [
         ("1.1", "1. Предмет"),
         ("1.2", "1. Предмет"),
         ("2.1", "2. Ціна"),
         ("2.2", "2. Ціна"),
     ]
-    assert outline[0] == OutlineItem(
+    assert clauses[0] == OutlineItem(
         number="1.1", section="1. Предмет", preview="1.1. Продавець передає пшеницю 3 класу."
     )
+
+
+def test_the_outline_returns_the_preamble_masked(shelf: ContractShelf) -> None:
+    outline = shelf.outline("k_001")
+
+    assert outline.contract_id == "k_001"
+    assert outline.preamble == "ДОГОВІР ПОСТАВКИ № 1\nПостачальник ТОВ «Агро», код [ЄДРПОУ]"
+
+
+def test_a_document_that_opens_with_a_clause_has_no_preamble(
+    shelf: ContractShelf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(contract, "pdf_pages", lambda path: ("1.1. Ціна.\n1.2. Оплата.\n",))
+
+    outline = shelf.outline("k_001")
+
+    assert outline.preamble is None
+    assert [item.number for item in outline.clauses] == ["1.1", "1.2"]
+
+
+def test_a_long_preamble_is_cut_in_the_outline(
+    shelf: ContractShelf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_preamble = "Сторони домовились про таке " * 50
+    monkeypatch.setattr(
+        contract, "pdf_pages", lambda path: (f"{long_preamble}\n1.1. Ціна.\n1.2. Оплата.\n",)
+    )
+
+    preamble = shelf.outline("k_001").preamble
+
+    assert preamble is not None
+    assert len(preamble) == PREAMBLE_CHARS
+    assert preamble.endswith("…")
 
 
 def test_a_long_clause_is_cut_in_the_outline(
@@ -281,7 +315,7 @@ def test_a_long_clause_is_cut_in_the_outline(
     long_clause = "1.1. " + "Покупець сплачує пеню " * 20
     monkeypatch.setattr(contract, "pdf_pages", lambda path: (f"{long_clause}\n1.2. Інше.\n",))
 
-    preview = shelf.outline("k_001")[0].preview
+    preview = shelf.outline("k_001").clauses[0].preview
 
     assert len(preview) == PREVIEW_CHARS
     assert preview.endswith("…")
@@ -404,8 +438,21 @@ def test_the_farmers_own_details_leave_the_server_as_their_tags(
     assert masked.clause("k_001", "1.1").text == (
         "1.1. Продавець [ГОСПОДАРСТВО], код [КОД_ГОСПОДАРСТВА], передає пшеницю."
     )
-    assert "[ГОСПОДАРСТВО]" in masked.outline("k_001")[0].preview
+    assert "[ГОСПОДАРСТВО]" in masked.outline("k_001").clauses[0].preview
     # the same file under another identity is read again, not taken from the cache
     assert plain.clause("k_001", "1.1").text == (
         "1.1. Продавець ФГ «Зелений Гай», код [ЄДРПОУ], передає пшеницю."
     )
+
+
+def test_the_farmers_own_details_are_masked_in_the_preamble(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = ("Продавець ФГ «Зелений Гай» і Покупець уклали договір.\n1.1. Ціна.\n1.2. Оплата.\n",)
+    monkeypatch.setattr(contract, "pdf_pages", lambda path: pages)
+    identity = FarmerIdentity(farm=("ФГ «Зелений Гай»",))
+    shelf = ContractShelf(root=root, farmer_id="farmer_a", identity=identity)
+
+    preamble = shelf.outline("k_001").preamble
+
+    assert preamble == "Продавець [ГОСПОДАРСТВО] і Покупець уклали договір."

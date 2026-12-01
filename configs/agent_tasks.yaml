@@ -278,8 +278,8 @@ tasks:
     # later version, names the agreement and says the clause was changed. "15" stands next to
     # its days, so "№ 15/09" does not count; "5 days" cannot be checked, "5 банк" is inside
     # "15 банківських", so "не змінил"/"не змінює" catch an answer that keeps the old term.
-    # The dates are not checked: they stand in the preamble, which no tool returns (run of 30.11,
-    # 11-13-19; #41)
+    # Both dates stand in the preamble, which contract_outline returns since #41 (the run of
+    # 30.11, 11-13-19, could name neither); "1 вересня" is inside "01 вересня"
     question: "У який строк трейдер має мені заплатити за договором syn_002?"
     checks:
       tools_required: [get_clause]
@@ -291,6 +291,8 @@ tasks:
         - ["6.1"]
         - ["syn_002_du1", "додатков"]
         - ["змінила", "змінено", "змінює", "нова редакція", "новій редакції", "раніше", "замість"]
+        - ["1 вересня", "01.09.2026"]
+        - ["20 жовтня", "20.10.2026"]
       answer_lacks: ["не змінил", "не змінює", "не змінено"]
 
   # --- memory across sessions and the farmer's feedback (#28, #29): the earlier sessions run

@@ -37,7 +37,7 @@ from src.servers.contract_access import (
     ContractSummary,
     InvalidRequest,
     NotFound,
-    OutlineItem,
+    Outline,
     UnreadableContract,
 )
 from src.servers.registry import register_read_only
@@ -72,7 +72,7 @@ def build_server(shelf: ContractShelf, *, tools_dir: Path = TOOLS_DIR) -> MCPSer
         with _refusals_for_the_model(shelf):
             return shelf.contracts()
 
-    def contract_outline(contract_id: ContractId) -> tuple[OutlineItem, ...]:
+    def contract_outline(contract_id: ContractId) -> Outline:
         with _refusals_for_the_model(shelf):
             return shelf.outline(contract_id)
 

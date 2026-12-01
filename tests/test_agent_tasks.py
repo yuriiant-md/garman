@@ -359,12 +359,33 @@ def test_t24_fails_an_answer_with_the_old_term(answer: str) -> None:
     assert not result.passed
 
 
-def test_t24_passes_the_answer_of_the_run_of_30_11() -> None:
-    answer = (
-        "Трейдер має заплатити протягом **15 банківських днів** з дати поставки партії. "
-        "Це діє за додатковою угодою syn_002_du1, яка змінила п. 6.1 договору. "
-        "Раніше в п. 6.1 було 5 банківських днів."
+T24_ANSWER_OF_30_11 = (
+    "Трейдер має заплатити протягом **15 банківських днів** з дати поставки партії. "
+    "Це діє за додатковою угодою syn_002_du1, яка змінила п. 6.1 договору. "
+    "Раніше в п. 6.1 було 5 банківських днів."
+)
+
+
+def test_t24_fails_the_answer_of_the_run_of_30_11_for_its_missing_dates() -> None:
+    result = check_task(
+        repo_task("t24_amendment"), run(trace(*T24_READS, answer=T24_ANSWER_OF_30_11))
     )
+
+    assert result.failures == (
+        "the answer has none of: 1 вересня, 01.09.2026",
+        "the answer has none of: 20 жовтня, 20.10.2026",
+    )
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [
+        "Договір від 01 вересня 2026 р., угода від 20 жовтня 2026 р.",
+        "Договір від 01.09.2026, угода від 20.10.2026.",
+    ],
+)
+def test_t24_passes_an_answer_with_both_dates(dates: str) -> None:
+    answer = f"{T24_ANSWER_OF_30_11} {dates}"
 
     result = check_task(repo_task("t24_amendment"), run(trace(*T24_READS, answer=answer)))
 

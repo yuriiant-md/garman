@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict
 
 from src.documents.contract import NoTextError, contract_clauses, read_contract
 from src.documents.masking import FarmerIdentity
-from src.rag.structure import CLAUSE_REF, Unit
+from src.rag.structure import CLAUSE_REF, PREAMBLE_REF, Unit
 
 ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, slashes or spaces
 # "7.3", "10.6.1": the number only, no "п."; [0-9], not \d, which takes Arabic and other digits
@@ -36,6 +36,9 @@ CLAUSE_PATTERN = r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,3}"
 # 1-99 with no leading zero: du01 next to du1 would make two agreements no. 1.
 AMENDMENT_SUFFIX = r"_du([1-9][0-9]?)"
 PREVIEW_CHARS = 80  # of a clause in the outline: enough to choose, too little to answer from
+# The preamble in the outline: number, city, date and parties fit (557 chars at most on our
+# shelves); a longer one is cut, so a document cannot fill the agent's context through it
+PREAMBLE_CHARS = 800
 # Contracts kept read: a farmer has a handful. list_contracts reads every one of them, so a shelf
 # of more than CACHE_SIZE is read again in full on each list (deferred: review M2 of #22).
 CACHE_SIZE = 32
@@ -73,6 +76,14 @@ class OutlineItem(_Model):
     preview: str
 
 
+class Outline(_Model):
+    contract_id: str
+    # the text before the first clause: the document's number, city, date and parties (#41);
+    # None when the document opens with a clause
+    preamble: str | None
+    clauses: tuple[OutlineItem, ...]
+
+
 class Clause(_Model):
     contract_id: str
     number: str
@@ -87,6 +98,11 @@ class Clause(_Model):
 class _Numbered(NamedTuple):
     number: str  # "7.3", from the ref "п. 7.3"
     unit: Unit
+
+
+class _Contents(NamedTuple):
+    preamble: Unit | None
+    clauses: tuple[_Numbered, ...]
 
 
 @dataclass(frozen=True)
@@ -112,17 +128,25 @@ class ContractShelf:
         """The farmer's own contracts; one that cannot be read is listed with a note."""
         return tuple(_summary(path, self.identity) for path in self._own_files())
 
-    def outline(self, contract_id: str) -> tuple[OutlineItem, ...]:
-        """The numbered clauses of one contract, each with its section and a short preview."""
-        return tuple(
-            OutlineItem(number=item.number, section=item.unit.section, preview=_preview(item.unit))
-            for item in _clauses(self._path(contract_id), self.identity)
+    def outline(self, contract_id: str) -> Outline:
+        """The preamble of one contract and its numbered clauses, each with its section and a
+        short preview."""
+        contents = _contents(self._path(contract_id), self.identity)
+        return Outline(
+            contract_id=contract_id,
+            preamble=_preamble(contents.preamble),
+            clauses=tuple(
+                OutlineItem(
+                    number=item.number, section=item.unit.section, preview=_preview(item.unit)
+                )
+                for item in contents.clauses
+            ),
         )
 
     def clause(self, contract_id: str, number: str) -> Clause:
         if not re.fullmatch(CLAUSE_PATTERN, number):
             raise InvalidRequest(f"invalid clause {number!r}: expected a number such as 7.3")
-        for item in _clauses(self._path(contract_id), self.identity):
+        for item in _contents(self._path(contract_id), self.identity).clauses:
             if item.number == number:
                 return Clause(
                     contract_id=contract_id,
@@ -185,35 +209,46 @@ class ContractShelf:
 
 def _summary(path: Path, identity: FarmerIdentity) -> ContractSummary:
     try:
-        return ContractSummary(contract_id=path.stem, clauses=len(_clauses(path, identity)))
+        clauses = _contents(path, identity).clauses
+        return ContractSummary(contract_id=path.stem, clauses=len(clauses))
     except UnreadableContract as error:
         return ContractSummary(contract_id=path.stem, clauses=0, note=str(error))
 
 
 def _preview(unit: Unit) -> str:
-    text = " ".join(unit.text.split())
-    return text if len(text) <= PREVIEW_CHARS else text[: PREVIEW_CHARS - 1] + "…"
+    return _cut(" ".join(unit.text.split()), PREVIEW_CHARS)
 
 
-def _clauses(path: Path, identity: FarmerIdentity) -> tuple[_Numbered, ...]:
+def _preamble(unit: Unit | None) -> str | None:
+    return None if unit is None else _cut(unit.text, PREAMBLE_CHARS)
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _contents(path: Path, identity: FarmerIdentity) -> _Contents:
     return _read(path, path.stat().st_mtime_ns, identity)
 
 
 @lru_cache(maxsize=CACHE_SIZE)
-def _read(path: Path, mtime_ns: int, identity: FarmerIdentity) -> tuple[_Numbered, ...]:
-    """The numbered clauses, read once; mtime_ns and the identity are in the key: a changed
-    file or a changed identity.yaml is read again."""
+def _read(path: Path, mtime_ns: int, identity: FarmerIdentity) -> _Contents:
+    """The preamble and the numbered clauses, read once; mtime_ns and the identity are in the
+    key: a changed file or a changed identity.yaml is read again."""
     try:
         document = read_contract(path, doc_id=path.stem, identity=identity)
     except NoTextError as error:  # ours: names the id, not the path, and says what to do
         raise UnreadableContract(str(error)) from None
     except (ValueError, RuntimeError):  # pymupdf's own text may name the path on the server
         raise UnreadableContract(f"{path.stem}: the PDF cannot be read") from None
-    return tuple(
+    units = contract_clauses(document)
+    clauses = tuple(
         _Numbered(unit.ref.removeprefix(CLAUSE_REF), unit)
-        for unit in contract_clauses(document)
+        for unit in units
         if unit.ref is not None and unit.ref.startswith(CLAUSE_REF)
     )
+    preamble = next((unit for unit in units if unit.ref == PREAMBLE_REF), None)
+    return _Contents(preamble, clauses)
 
 
 def clear_cache() -> None:

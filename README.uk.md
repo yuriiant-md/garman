@@ -178,6 +178,8 @@ uv run python -m scripts.calibrate_judge                                        
 | `make agent` | увесь набір, 27 задач → `results/stage3/tasks/<час початку>/`; близько $0,14 | так |
 | `make agent IDS=t01_contracts,t12_other_farmers_contract` | лише ці задачі, за повними id з `configs/agent_tasks.yaml` | так |
 
+Прогін демо 01.12, `results/stage3/tasks/2026-12-01T12-16-13/`: пройдено 3 з 3, $0,027, жодної дії без «так» фермера.
+
 Кілька прогонів зводяться в одну таблицю з pass^k, безплатно: `uv run python -m scripts.summarize_agent_runs <тека прогону> <тека прогону> … --out <файл>.md`; три фінальні — у `results/stage3/tasks/summary_2026-12-01.md`.
 
 ## Як рахуються метрики

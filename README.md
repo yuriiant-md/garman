@@ -178,6 +178,8 @@ The paid LLM judge is not in `make`: it runs by hand or from CI (see "How answer
 | `make agent` | the whole task set, 27 tasks → `results/stage3/tasks/<start time>/`; about $0.14 | yes |
 | `make agent IDS=t01_contracts,t12_other_farmers_contract` | only these tasks, by their full ids in `configs/agent_tasks.yaml` | yes |
 
+The demo run of 01.12, `results/stage3/tasks/2026-12-01T12-16-13/`: 3 of 3 passed, $0.027, no action without the farmer's yes.
+
 Several runs become one table with pass^k, free: `uv run python -m scripts.summarize_agent_runs <run folder> <run folder> … --out <file>.md`; the final three are in `results/stage3/tasks/summary_2026-12-01.md`.
 
 ## How the metrics are counted

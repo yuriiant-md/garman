@@ -1,7 +1,5 @@
 from pathlib import Path
 
-import anthropic
-import httpx2
 import pytest
 
 from src.agents.limits import MemoryConfig
@@ -17,9 +15,9 @@ from src.agents.memory import (
 from src.agents.model import MalformedReply
 from src.agents.profile import FactKey
 from src.extraction.prompts import load_prompt
+from src.llm.calls import CallKind, ModelCallError
 from tests.agent_fixtures import MEMORY, FakeModel, turn
 
-REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
 PRICES = (1.0, 5.0)  # USD per 1M tokens, input and output
 TTL_DAYS = {key: 365 for key in FactKey}
 CAP, ROOM = 100, 30  # history_max_tokens and summary_max_tokens of these tests
@@ -249,24 +247,32 @@ def test_a_summarized_dialogue_always_fits_the_cap(turns: int, chars: int) -> No
 
 
 @pytest.mark.parametrize(
-    "error",
+    "error, says",
     [
-        anthropic.APITimeoutError(request=REQUEST),
-        anthropic.APIConnectionError(request=REQUEST),
-        anthropic.InternalServerError(
-            "overloaded", response=httpx2.Response(529, request=REQUEST), body=None
+        (
+            ModelCallError(CallKind.TIMEOUT, "Request timed out."),
+            "ModelCallError (timeout): Request timed out.",
         ),
-        MalformedReply("not JSON"),
+        (
+            ModelCallError(CallKind.CONNECTION, "Connection error."),
+            "ModelCallError (connection): Connection error.",
+        ),
+        (
+            ModelCallError(CallKind.STATUS, "overloaded", 529),
+            "ModelCallError (status 529): overloaded",
+        ),
+        (MalformedReply("not JSON"), "MalformedReply: not JSON"),
     ],
 )
-def test_a_model_failure_keeps_the_dialogue_and_names_the_error(error: Exception) -> None:
+def test_a_model_failure_keeps_the_dialogue_and_names_the_error(
+    error: Exception, says: str
+) -> None:
     talk = dialogue(*(sized(index) for index in range(1, 5)))
 
     compacted, call = summarizer(FakeModel(error)).compact(talk)
 
     assert compacted == talk  # nothing is lost: the next question tries again
-    assert call is not None and call.error is not None
-    assert type(error).__name__ in call.error
+    assert call is not None and call.error == says
     assert call.cost_usd == 0
 
 
@@ -291,13 +297,9 @@ def test_an_empty_summary_is_not_used() -> None:
 
 
 def test_an_error_that_means_the_request_is_wrong_is_raised() -> None:
-    model = FakeModel(
-        anthropic.AuthenticationError(
-            "bad key", response=httpx2.Response(401, request=REQUEST), body=None
-        )
-    )
+    model = FakeModel(ModelCallError(CallKind.STATUS, "bad key", 401))
 
-    with pytest.raises(anthropic.AuthenticationError):
+    with pytest.raises(ModelCallError, match="bad key"):
         summarizer(model).compact(dialogue(*(sized(index) for index in range(1, 5))))
 
 

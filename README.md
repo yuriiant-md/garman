@@ -391,6 +391,7 @@ Every tool call of the agent goes through `src/agents/faults.py`, so no tool can
 - **An honest "unavailable".** When the attempts run out, the model reads that the tool is unavailable and that it must say so to the farmer, not answer from memory.
 - **The answer is checked by a schema.** A local tool has a Pydantic model of its output (`search_corpus` → `CorpusHits`), an MCP tool the server's `outputSchema` (checked with `jsonschema`; a tool without one stops the start). An answer off its schema is an error in the trace, never a result with a field silently missing.
 - **The trace** keeps the attempts of each call (`attempts`) and the faults of the run (`faults`). A tool's error is cut to 500 characters.
+- **The model's own failure** is not a tool's: the SDK retries it itself (`models.yaml`), and what is left reaches the agent as `ModelCallError` from `src/llm/calls.py`, never as the SDK's class (`src/agents/model.py`). A timeout, a lost connection, a 429 or 5xx, or a reply the agent cannot act on (`MalformedReply`) stops the run with `stop_reason: error`, and what the tools found so far is the partial answer; the trace's `error` names our class and the kind, e.g. `ModelCallError (timeout): …` or `ModelCallError (status 529): …`. A 400 or 401 means the request itself is wrong: it is raised as a bug. Traces before #42 (02.12.2026) name the SDK's class instead, e.g. `APITimeoutError: …`.
 
 `FAULTS` turns faults on: one fault per attempt of every tool call, in order; the attempts after the list are real.
 

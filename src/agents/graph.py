@@ -59,7 +59,6 @@ from pathlib import Path
 from typing import Literal, TypedDict
 from uuid import uuid4
 
-import anthropic
 from anthropic.types import MessageParam
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -85,6 +84,7 @@ from src.agents.model import (
     MalformedReply,
     ModelTurn,
     ToolRequest,
+    failure_text,
     is_transient,
     tool_results_message,
 )
@@ -97,6 +97,7 @@ from src.agents.trace import (
     TraceStep,
     append_trace,
 )
+from src.llm.calls import ModelCallError
 
 USABLE_FINISHES = frozenset({"end_turn", "tool_use"})  # any other stop cannot be acted on
 NODES_PER_STEP = 4  # check, model, confirm, tools
@@ -312,10 +313,10 @@ class Agent:
                 messages=state["messages"],
                 tools=[tool.spec for tool in self.tools],
             )
-        except (anthropic.APIError, MalformedReply) as error:
+        except (ModelCallError, MalformedReply) as error:
             if not is_transient(error):
                 raise  # the request itself is wrong: a bug to fix, not a farmer's problem
-            return {"stop_reason": StopReason.ERROR, "error": f"{type(error).__name__}: {error}"}
+            return {"stop_reason": StopReason.ERROR, "error": failure_text(error)}
         return self._after_turn(state, turn)
 
     def _after_turn(self, state: AgentState, turn: ModelTurn) -> Update:

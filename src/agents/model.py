@@ -7,7 +7,8 @@ Unlike the extractor of stage 1, the model is not forced to call a tool (`tool_c
 deciding when to search, when to calculate and when to answer is the agent's job.
 
 Retries and timeouts of one call are the SDK's own (models.yaml: timeout_s, max_retries). An error
-left after them is not caught here: the graph stops the run with `error` and keeps the trace.
+left after them leaves `call` as a ModelCallError (src/llm/calls.py), never as the SDK's own class,
+which stays behind as its cause: the graph stops the run with `error` and keeps the trace (#42).
 """
 
 import time
@@ -27,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from src.agents.trace import ToolCall
 from src.extraction.anthropic_extractor import AnthropicConfig, OutputArgs
-from src.extraction.retry import is_retryable
+from src.llm.calls import CallKind, ModelCallError, translate
 
 
 class MalformedReply(Exception):
@@ -40,9 +41,17 @@ def is_transient(error: BaseException) -> bool:
     Any other one means the request itself is wrong (a bad key, a bad request): a bug to raise,
     as in stages 1 and 2. The agent (graph.py) and the summary (memory.py) share this rule.
     """
-    if isinstance(error, anthropic.APIStatusError):
-        return is_retryable(error.status_code)
-    return isinstance(error, anthropic.APIConnectionError | MalformedReply)  # timeouts included
+    if isinstance(error, ModelCallError):
+        return error.transient
+    return isinstance(error, MalformedReply)
+
+
+def failure_text(error: ModelCallError | MalformedReply) -> str:
+    """A model failure as the trace keeps it: our class, and for a failed call its kind."""
+    if isinstance(error, MalformedReply):
+        return f"MalformedReply: {error}"
+    kind = f"status {error.status_code}" if error.kind is CallKind.STATUS else error.kind
+    return f"ModelCallError ({kind}): {error}"
 
 
 class ToolRequest(BaseModel):
@@ -101,14 +110,17 @@ class AnthropicChatModel:
         if tools:
             tooling = {"tools": tools, "tool_choice": {"type": "auto"}}
         started = time.perf_counter()
-        response = self._client.messages.create(
-            model=self.config.model,
-            max_tokens=self.config.max_tokens,
-            system=system,
-            messages=messages,
-            **tooling,
-            **effort,
-        )
+        try:
+            response = self._client.messages.create(
+                model=self.config.model,
+                max_tokens=self.config.max_tokens,
+                system=system,
+                messages=messages,
+                **tooling,
+                **effort,
+            )
+        except anthropic.APIError as error:
+            raise translate(error) from error
         return ModelTurn(
             text="".join(block.text for block in response.content if block.type == "text"),
             tool_requests=tuple(

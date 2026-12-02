@@ -21,7 +21,7 @@ Errors (review of 12.11, G-005 and G-011):
 Four copies of this loop live on in stages 1 and 2 (anthropic_extractor.py,
 openrouter_extractor.py, answerer.py, judge.py): the report numbers rest on them, so they move
 here after the hand-in. The agent's own model call is not this loop: it decides itself when to
-answer; its errors are #42.
+answer. Its errors are ModelCallError all the same, by `translate` in src/agents/model.py (#42).
 """
 
 from collections.abc import Callable, Sequence

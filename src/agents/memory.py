@@ -32,13 +32,13 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-import anthropic
 from anthropic.types import MessageParam
 from pydantic import BaseModel, ConfigDict
 
 from src.agents.limits import MemoryConfig, Usage
-from src.agents.model import ChatModel, MalformedReply, is_transient
+from src.agents.model import ChatModel, MalformedReply, failure_text, is_transient
 from src.agents.trace import SummaryCall
+from src.llm.calls import ModelCallError
 
 CHARS_PER_TOKEN = 2.0  # measured 2.37 on the questions of 25.11; rounded down for a margin
 SUMMARY_PROMPT_PATH = Path("prompts/summary_v1.md")
@@ -123,10 +123,10 @@ class Summarizer:
                 messages=[{"role": "user", "content": _transcript(dialogue.summary, folded)}],
                 tools=[],
             )
-        except (anthropic.APIError, MalformedReply) as error:
+        except (ModelCallError, MalformedReply) as error:
             if not is_transient(error):
                 raise  # the request itself is wrong: a bug to fix
-            return dialogue, self._failed(call, f"{type(error).__name__}: {error}")
+            return dialogue, self._failed(call, failure_text(error))
         usage = Usage().add_call(
             input_tokens=turn.input_tokens, output_tokens=turn.output_tokens, prices=self.prices
         )

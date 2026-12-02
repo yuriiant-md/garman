@@ -12,11 +12,13 @@ from src.agents.model import (
     MalformedReply,
     ModelTurn,
     ToolRequest,
+    failure_text,
     is_transient,
     tool_results_message,
 )
 from src.agents.trace import ToolCall
 from src.extraction.anthropic_extractor import AnthropicConfig
+from src.llm.calls import CallKind, ModelCallError
 
 CONFIG = AnthropicConfig(
     model="claude-haiku-5-5", timeout_s=60, max_retries=3, max_tokens=8192, effort="medium"
@@ -169,31 +171,44 @@ def test_a_missing_stop_reason_is_named_unknown_not_none() -> None:
     assert turn.finish == "unknown"
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        anthropic.APITimeoutError(request=REQUEST),
-        anthropic.RateLimitError(
-            "slow down", response=httpx2.Response(429, request=REQUEST), body=None
-        ),
-    ],
-)
-def test_an_error_left_after_the_sdk_retries_reaches_the_caller(error: Exception) -> None:
-    with pytest.raises(type(error)):
-        call(error)
-
-
 def status_error(cls: type[anthropic.APIStatusError], code: int) -> anthropic.APIStatusError:
     return cls("no", response=httpx2.Response(code, request=REQUEST), body=None)
 
 
 @pytest.mark.parametrize(
+    "error, kind",
+    [
+        (anthropic.APITimeoutError(request=REQUEST), CallKind.TIMEOUT),
+        (anthropic.APIConnectionError(request=REQUEST), CallKind.CONNECTION),
+        (status_error(anthropic.RateLimitError, 429), CallKind.STATUS),
+        (status_error(anthropic.InternalServerError, 529), CallKind.STATUS),
+        (status_error(anthropic.AuthenticationError, 401), CallKind.STATUS),
+        (status_error(anthropic.BadRequestError, 400), CallKind.STATUS),
+        (
+            anthropic.APIResponseValidationError(
+                response=httpx2.Response(200, request=REQUEST), body=None
+            ),
+            CallKind.RESPONSE,
+        ),
+    ],
+)
+def test_an_error_left_after_the_sdk_retries_reaches_the_caller_as_a_model_call_error(
+    error: anthropic.APIError, kind: CallKind
+) -> None:
+    with pytest.raises(ModelCallError) as raised:
+        call(error)
+
+    assert raised.value.kind is kind
+    assert raised.value.__cause__ is error  # the SDK's error stays behind, as the cause
+
+
+@pytest.mark.parametrize(
     "error",
     [
-        anthropic.APITimeoutError(request=REQUEST),
-        anthropic.APIConnectionError(request=REQUEST),
-        status_error(anthropic.RateLimitError, 429),
-        status_error(anthropic.InternalServerError, 529),
+        ModelCallError(CallKind.TIMEOUT, "Request timed out."),
+        ModelCallError(CallKind.CONNECTION, "Connection error."),
+        ModelCallError(CallKind.STATUS, "slow down", 429),
+        ModelCallError(CallKind.STATUS, "overloaded", 529),
         MalformedReply("tool input is not JSON"),
     ],
 )
@@ -204,13 +219,35 @@ def test_a_busy_or_unreachable_model_is_a_transient_failure(error: Exception) ->
 @pytest.mark.parametrize(
     "error",
     [
-        status_error(anthropic.AuthenticationError, 401),
-        status_error(anthropic.BadRequestError, 400),
+        ModelCallError(CallKind.STATUS, "bad key", 401),
+        ModelCallError(CallKind.STATUS, "bad request", 400),
+        ModelCallError(CallKind.RESPONSE, "the reply does not read as the SDK expects"),
+        anthropic.APITimeoutError(request=REQUEST),  # the SDK's own class never gets this far
         ValueError("a bug of ours"),
     ],
 )
 def test_a_wrong_request_or_a_bug_is_not_transient(error: Exception) -> None:
     assert is_transient(error) is False
+
+
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        (
+            ModelCallError(CallKind.TIMEOUT, "Request timed out."),
+            "ModelCallError (timeout): Request timed out.",
+        ),
+        (
+            ModelCallError(CallKind.STATUS, "overloaded", 529),
+            "ModelCallError (status 529): overloaded",
+        ),
+        (MalformedReply("tool input is not JSON"), "MalformedReply: tool input is not JSON"),
+    ],
+)
+def test_a_failure_is_named_by_its_class_and_kind_for_the_trace(
+    error: Exception, text: str
+) -> None:
+    assert failure_text(error) == text
 
 
 # --- tool results

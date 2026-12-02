@@ -2,6 +2,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anthropic
@@ -11,9 +12,11 @@ from pydantic import BaseModel, Field
 
 from src.agents.graph import Agent
 from src.agents.limits import Limits, StopReason
-from src.agents.model import MalformedReply
+from src.agents.model import AnthropicChatModel, ChatModel, MalformedReply
 from src.agents.tools import Tool, ToolArgs, ToolDescription
 from src.agents.trace import SummaryCall, Trace
+from src.extraction.anthropic_extractor import AnthropicConfig
+from src.llm.calls import CallKind, ModelCallError
 from src.rag.documents import read_jsonl
 from tests.agent_fixtures import Clock, FakeModel, ask, tool_results, turn
 
@@ -22,6 +25,9 @@ LIMITS = Limits(
 )
 PRICES = (1.0, 5.0)  # USD per 1M tokens
 REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+MODEL_CONFIG = AnthropicConfig(
+    model="claude-haiku-5-5", timeout_s=60, max_retries=0, max_tokens=8192
+)
 
 
 class QueryArgs(ToolArgs):
@@ -57,7 +63,7 @@ SEARCH = tool("search_corpus", search)
 
 
 def make_agent(
-    model: FakeModel,
+    model: ChatModel,
     tools: tuple[Tool[Any], ...] = (SEARCH,),
     limits: Limits = LIMITS,
     clock: Clock | None = None,
@@ -365,14 +371,12 @@ def test_two_tools_with_one_name_are_refused_when_the_agent_is_built() -> None:
     "error, says",
     [
         (
-            anthropic.InternalServerError(
-                "overloaded", response=httpx2.Response(529, request=REQUEST), body=None
-            ),
-            "overloaded",
+            ModelCallError(CallKind.STATUS, "overloaded", 529),
+            "ModelCallError (status 529): overloaded",
         ),
-        (anthropic.APITimeoutError(request=REQUEST), "APITimeoutError"),
-        (anthropic.APIConnectionError(request=REQUEST), "APIConnectionError"),
-        (MalformedReply("tool input is not JSON"), "tool input is not JSON"),
+        (ModelCallError(CallKind.TIMEOUT, "Request timed out."), "ModelCallError (timeout)"),
+        (ModelCallError(CallKind.CONNECTION, "Connection error."), "ModelCallError (connection)"),
+        (MalformedReply("tool input is not JSON"), "MalformedReply: tool input is not JSON"),
     ],
 )
 def test_a_model_failure_left_after_the_sdk_retries_stops_the_run_as_error(
@@ -389,14 +393,43 @@ def test_a_model_failure_left_after_the_sdk_retries_stops_the_run_as_error(
 
 
 def test_an_error_that_means_the_request_is_wrong_is_raised() -> None:
-    model = FakeModel(
-        anthropic.AuthenticationError(
-            "bad key", response=httpx2.Response(401, request=REQUEST), body=None
-        )
-    )
+    model = FakeModel(ModelCallError(CallKind.STATUS, "bad key", 401))
 
-    with pytest.raises(anthropic.AuthenticationError):
+    with pytest.raises(ModelCallError, match="bad key"):
         make_agent(model).run("?")
+
+
+def real_model_failing_with(error: anthropic.APIError) -> AnthropicChatModel:
+    """The real model behind a client that only fails: the SDK's error meets our boundary."""
+
+    def fail(**_: object) -> object:
+        raise error
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=fail))
+    return AnthropicChatModel(MODEL_CONFIG, client=client)  # type: ignore[arg-type]
+
+
+def test_a_timeout_of_the_real_model_reaches_the_trace_as_a_model_call_error() -> None:
+    model = real_model_failing_with(anthropic.APITimeoutError(request=REQUEST))
+
+    trace = make_agent(model).run("?")
+
+    assert trace.stop_reason == StopReason.ERROR
+    assert trace.error is not None
+    assert trace.error.startswith("ModelCallError (timeout): Request timed out")
+
+
+def test_a_wrong_request_to_the_real_model_is_raised_as_a_model_call_error() -> None:
+    bad_key = anthropic.AuthenticationError(
+        "bad key", response=httpx2.Response(401, request=REQUEST), body=None
+    )
+    model = real_model_failing_with(bad_key)
+
+    with pytest.raises(ModelCallError) as raised:
+        make_agent(model).run("?")
+
+    assert raised.value.status_code == 401
+    assert raised.value.__cause__ is bad_key
 
 
 @pytest.mark.parametrize(

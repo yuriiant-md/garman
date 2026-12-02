@@ -30,7 +30,7 @@ from pathlib import Path
 from src.documents.contract import NoTextError, contract_clauses, contract_document
 from src.documents.masking import mask_parts
 from src.documents.pdf import pdf_pages
-from src.documents.photo import VisionReader, image_png, page_photos
+from src.documents.photo import TRANSCRIBE_PROMPT, VisionReader, image_png, page_photos
 from src.extraction.metrics import REFERENCE_DIRS, cost_usd, load_references
 from src.extraction.prompts import load_prompt
 from src.extraction.run import (
@@ -44,7 +44,6 @@ from src.extraction.scoring import Counts, FieldScore, score_deal
 from src.rag.structure import CLAUSE_REF
 
 MODEL = "haiku-5.5"  # the production model of stage 1 reads the photos too
-TRANSCRIBE_PROMPT = Path("prompts/transcribe_v1.md")
 EXTRACT_PROMPT = Path("prompts/extract_v2.md")  # production (prompts/CHANGELOG.md, v3)
 PHOTOS_DIR = Path("data/raw/photos")
 PROZORRO_RAW = Path("data/raw/prozorro")

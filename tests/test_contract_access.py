@@ -20,6 +20,8 @@ from src.servers.contract_access import (
     OutlineItem,
     UnreadableContract,
 )
+from tests.test_documents_contract import photographed
+from tests.test_documents_photo import photo
 
 PAGES = (
     "ДОГОВІР ПОСТАВКИ № 1\nПостачальник ТОВ «Агро», код 12345678\n",
@@ -456,3 +458,170 @@ def test_the_farmers_own_details_are_masked_in_the_preamble(
     preamble = shelf.outline("k_001").preamble
 
     assert preamble == "Продавець [ГОСПОДАРСТВО] і Покупець уклали договір."
+
+
+# --- a contract the farmer photographed (#32): <contract_id>/page_N.jpg, read into page_N.txt
+
+
+def test_a_photographed_contract_is_listed_and_cited_like_a_pdf(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_a" / "k_003", PAGES)
+
+    assert ContractSummary(contract_id="k_003", clauses=4) in shelf.contracts()
+    clause = shelf.clause("k_003", "2.2")
+    assert clause.text == "2.2. Пеня 0,1% за кожен день прострочення."
+    assert clause.pages == (3,)  # the photo it was read from
+
+
+def test_photos_not_read_yet_are_listed_with_a_note_saying_what_to_run(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_a" / "k_003", (PAGES[0], None))
+
+    [summary] = [s for s in shelf.contracts() if s.contract_id == "k_003"]
+
+    assert summary.clauses == 0
+    assert summary.note is not None and "page 2 is not read yet" in summary.note
+    assert "transcribe_photos" in summary.note
+
+
+def test_a_photo_folder_with_a_missing_page_is_unreadable_and_names_no_folder(
+    root: Path, shelf: ContractShelf
+) -> None:
+    folder = root / "farmer_a" / "k_003"
+    photo(folder / "page_2.jpg")
+
+    with pytest.raises(UnreadableContract, match="k_003: page 1 is missing") as error:
+        shelf.outline("k_003")
+
+    assert str(root) not in str(error.value)
+
+
+def test_another_farmers_photographed_contract_is_denied_with_403(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_b" / "k_901", SHORT)
+
+    with pytest.raises(AccessDenied, match="403"):
+        shelf.outline("k_901")
+
+
+def test_a_symlink_to_another_farmers_photo_folder_is_denied_and_not_listed(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_b" / "k_901", SHORT)
+    (root / "farmer_a" / "k_link").symlink_to(root / "farmer_b" / "k_901")
+
+    assert "k_link" not in [summary.contract_id for summary in shelf.contracts()]
+    with pytest.raises(AccessDenied, match="403"):
+        shelf.outline("k_link")
+
+
+def test_a_photographed_agreement_is_listed_with_its_contract(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_a" / "k_001_du1", SHORT)
+
+    assert shelf.clause("k_001", "2.2").amendments == ("k_001_du1",)
+
+
+def test_a_contract_both_in_pdf_and_in_photos_is_listed_once_and_read_from_the_pdf(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_a" / "k_001", SHORT)
+
+    assert shelf.contracts() == (
+        ContractSummary(contract_id="k_001", clauses=4),  # PAGES: the PDF, not the photos
+        ContractSummary(contract_id="k_002", clauses=2),
+    )
+
+
+def test_a_page_read_again_is_read_again(root: Path, shelf: ContractShelf) -> None:
+    folder = photographed(root / "farmer_a" / "k_003", SHORT)
+    shelf.outline("k_003")
+    page = folder / "page_1.txt"
+    page.write_text("ДОГОВІР № 2\n1.1. Ціна 9 500 грн.\n", encoding="utf-8")
+    stat = page.stat()
+    os.utime(page, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    assert [item.number for item in shelf.outline("k_003").clauses] == ["1.1"]
+
+
+@pytest.mark.parametrize("target", ["another farmer", "outside the root"])
+def test_a_page_text_linked_out_of_its_folder_is_refused_and_names_no_path(
+    root: Path, shelf: ContractShelf, tmp_path: Path, target: str
+) -> None:
+    folder = photographed(root / "farmer_a" / "k_003", SHORT)
+    theirs = photographed(root / "farmer_b" / "k_901", ("ЧУЖИЙ ДОГОВІР\n1.1. Ціна 7 000 грн.\n",))
+    outside = tmp_path / "secret.txt"
+    outside.write_text("1.1. Чужий текст.\n", encoding="utf-8")
+    page = folder / "page_1.txt"
+    page.unlink()
+    page.symlink_to(theirs / "page_1.txt" if target == "another farmer" else outside)
+
+    with pytest.raises(UnreadableContract, match="k_003: page 1") as error:
+        shelf.outline("k_003")
+
+    assert str(root) not in str(error.value) and str(tmp_path) not in str(error.value)
+
+
+def test_a_broken_page_text_link_is_a_note_and_the_other_contracts_are_still_listed(
+    root: Path, shelf: ContractShelf, tmp_path: Path
+) -> None:
+    folder = photographed(root / "farmer_a" / "k_003", SHORT)
+    page = folder / "page_1.txt"
+    page.unlink()
+    page.symlink_to(tmp_path / "gone.txt")
+
+    summaries = {summary.contract_id: summary for summary in shelf.contracts()}
+
+    assert summaries["k_001"].clauses == 4
+    note = summaries["k_003"].note
+    assert note is not None and "k_003: page 1" in note and str(tmp_path) not in note
+
+
+def test_a_photo_folder_with_a_dot_in_its_name_is_not_a_contract(
+    root: Path, shelf: ContractShelf
+) -> None:
+    photographed(root / "farmer_a" / "k_003.bak", SHORT)
+
+    assert [summary.contract_id for summary in shelf.contracts()] == ["k_001", "k_002"]
+    with pytest.raises(NotFound, match="404"):
+        shelf.outline("k_003")
+
+
+def test_a_contract_gone_while_listed_is_a_note_that_names_no_path(
+    root: Path, shelf: ContractShelf, monkeypatch: pytest.MonkeyPatch, reads: list[str]
+) -> None:
+    changed_ns = contract_access._changed_ns
+
+    def gone(path: Path) -> int:  # removed between iterdir() and stat()
+        if path.name == "k_001.pdf":
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return changed_ns(path)
+
+    monkeypatch.setattr(contract_access, "_changed_ns", gone)
+
+    summaries = {summary.contract_id: summary for summary in shelf.contracts()}
+
+    assert summaries["k_002"].clauses == 2
+    assert summaries["k_001"].note == "k_001: the contract cannot be read"
+
+
+def test_a_broken_page_link_repaired_with_an_old_file_is_read_again(
+    root: Path, shelf: ContractShelf
+) -> None:
+    folder = photographed(root / "farmer_a" / "k_003", SHORT)
+    page = folder / "page_1.txt"
+    text = page.read_text(encoding="utf-8")
+    page.unlink()
+    page.symlink_to("copied.txt")  # broken until the file is copied in
+    shelf.contracts()  # the note is cached
+    copied = folder / "copied.txt"
+    copied.write_text(text, encoding="utf-8")
+    os.utime(copied, ns=(0, 0))  # cp -p keeps the old time
+
+    [summary] = [s for s in shelf.contracts() if s.contract_id == "k_003"]
+
+    assert (summary.clauses, summary.note) == (2, None)

@@ -1,5 +1,7 @@
 import base64
+import json
 import struct
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf
@@ -8,12 +10,15 @@ import pytest
 from src.documents.photo import (
     MAX_LONG_EDGE,
     NO_TEXT,
+    TRANSCRIPT_NAME,
     PageText,
     PhotoError,
+    Transcription,
     VisionReader,
     image_jpeg,
     image_png,
     page_photos,
+    transcribe_folder,
 )
 from src.extraction.prompts import Prompt
 from tests.test_anthropic_extractor import HAIKU_55, FakeClient, text_reply
@@ -254,3 +259,114 @@ def test_a_cut_off_page_is_not_kept_or_asked_again(tmp_path: Path) -> None:
     assert page.text is None
     assert page.error is not None and "cut off" in page.error
     assert len(client.calls) == 1
+
+
+def test_the_reader_names_the_model_and_prompt_its_text_comes_from() -> None:
+    reader = VisionReader(HAIKU_55, PROMPT, client=FakeClient([]))  # type: ignore[arg-type]
+
+    assert reader.source == {"model": "claude-haiku-5-5", "prompt": "v1"}
+
+
+# --- a folder of photos read once
+
+
+@dataclass
+class FakeReader:
+    """Reads each photo as the text given for its name; None is a page the model gave no text."""
+
+    texts: dict[str, str | None]
+    source: dict[str, str] = field(default_factory=lambda: {"model": "m", "prompt": "v1"})
+    read_photos: list[str] = field(default_factory=list)
+
+    def read(self, photo: Path) -> PageText:
+        self.read_photos.append(photo.name)
+        text = self.texts[photo.name]
+        return PageText(
+            text=text,
+            error=None if text else NO_TEXT,
+            input_tokens=1000,
+            output_tokens=300,
+            attempts=1 if text else 2,
+        )
+
+
+def test_page_texts_next_to_the_photos_are_not_taken_for_pages(tmp_path: Path) -> None:
+    photo(tmp_path / "page_1.jpg")
+    (tmp_path / "page_1.txt").write_text("1.1. Ціна.", encoding="utf-8")
+    (tmp_path / TRANSCRIPT_NAME).write_text("{}", encoding="utf-8")
+
+    assert page_photos(tmp_path) == (tmp_path / "page_1.jpg",)
+
+
+def test_each_page_is_written_next_to_its_photo(tmp_path: Path) -> None:
+    photo(tmp_path / "page_1.jpg")
+    photo(tmp_path / "page_2.png")
+    reader = FakeReader({"page_1.jpg": "1.1. Ціна.", "page_2.png": "2.1. Оплата."})
+
+    done = transcribe_folder(tmp_path, reader)
+
+    assert (tmp_path / "page_1.txt").read_text(encoding="utf-8") == "1.1. Ціна."
+    assert (tmp_path / "page_2.txt").read_text(encoding="utf-8") == "2.1. Оплата."
+    assert done == Transcription(
+        written=(1, 2), kept=(), failed=(), input_tokens=2000, output_tokens=600
+    )
+
+
+def test_a_page_read_before_is_not_paid_for_again(tmp_path: Path) -> None:
+    photo(tmp_path / "page_1.jpg")
+    photo(tmp_path / "page_2.jpg")
+    (tmp_path / "page_1.txt").write_text("1.1. Ціна.", encoding="utf-8")
+    reader = FakeReader({"page_2.jpg": "2.1. Оплата."})
+
+    done = transcribe_folder(tmp_path, reader)
+
+    assert reader.read_photos == ["page_2.jpg"]
+    assert (done.written, done.kept) == ((2,), (1,))
+
+
+def test_a_page_with_no_text_is_not_written_so_the_next_run_reads_it_again(
+    tmp_path: Path,
+) -> None:
+    photo(tmp_path / "page_1.jpg")
+    photo(tmp_path / "page_2.jpg")
+    reader = FakeReader({"page_1.jpg": "1.1. Ціна.", "page_2.jpg": None})
+
+    done = transcribe_folder(tmp_path, reader)
+
+    assert done.failed == ((2, NO_TEXT),)
+    assert not (tmp_path / "page_2.txt").exists()
+    assert (done.input_tokens, done.output_tokens) == (2000, 600)  # a failed page is paid too
+
+
+def test_the_transcript_says_which_model_and_prompt_wrote_each_page(tmp_path: Path) -> None:
+    photo(tmp_path / "page_1.jpg")
+    transcribe_folder(tmp_path, FakeReader({"page_1.jpg": "1.1. Ціна."}))
+    photo(tmp_path / "page_2.jpg")
+    later = FakeReader({"page_2.jpg": "2.1. Оплата."}, source={"model": "m", "prompt": "v2"})
+
+    transcribe_folder(tmp_path, later)
+
+    transcript = json.loads((tmp_path / TRANSCRIPT_NAME).read_text(encoding="utf-8"))
+    assert transcript == {
+        "1": {"model": "m", "prompt": "v1", "input_tokens": 1000, "output_tokens": 300},
+        "2": {"model": "m", "prompt": "v2", "input_tokens": 1000, "output_tokens": 300},
+    }
+
+
+def test_a_page_text_in_capitals_is_not_taken_for_a_page(tmp_path: Path) -> None:
+    photo(tmp_path / "page_1.jpg")
+    (tmp_path / "page_2.TXT").write_text("1.1. Ціна.", encoding="utf-8")
+
+    assert page_photos(tmp_path) == (tmp_path / "page_1.jpg",)
+
+
+def test_a_page_whose_text_fails_to_be_written_leaves_no_file_so_it_is_read_again(
+    tmp_path: Path,
+) -> None:
+    photo(tmp_path / "page_1.jpg")
+    unwritable = "1.1. Ціна \ud800"  # a lone surrogate fails in UTF-8, as a full disk would
+
+    with pytest.raises(UnicodeEncodeError):
+        transcribe_folder(tmp_path, FakeReader({"page_1.jpg": unwritable}))
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["page_1.jpg"]

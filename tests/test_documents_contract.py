@@ -4,8 +4,15 @@ import pymupdf
 import pytest
 
 from src.documents import contract
-from src.documents.contract import NoTextError, contract_clauses, read_contract
+from src.documents.contract import (
+    NoTextError,
+    contract_clauses,
+    read_contract,
+    read_photo_contract,
+)
+from src.documents.masking import FarmerIdentity
 from src.rag.documents import Document, DocumentPart
+from tests.test_documents_photo import photo
 
 PAGES = (
     "ДОГОВІР ПОСТАВКИ № 1\nПостачальник ТОВ «Агро», код 12345678\nCOMPANY\n",
@@ -115,3 +122,47 @@ def test_a_clause_longer_than_a_chunk_is_split_into_its_subclauses() -> None:
     clauses = contract_clauses(document)
 
     assert [c.ref for c in clauses] == ["п. 7.3", "п. 7.3.1", "п. 7.3.2"]
+
+
+# --- a contract the farmer photographed: page_N.jpg, read into page_N.txt
+
+
+def photographed(folder: Path, pages: tuple[str | None, ...]) -> Path:
+    """A photo folder; a page given as None was photographed but is not read yet."""
+    for number, text in enumerate(pages, start=1):
+        photo(folder / f"page_{number}.jpg")
+        if text is not None:
+            (folder / f"page_{number}.txt").write_text(text, encoding="utf-8")
+    return folder
+
+
+def test_a_photographed_contract_reads_like_a_pdf(tmp_path: Path) -> None:
+    folder = photographed(tmp_path / "farmer_a" / "k_002", PAGES)
+
+    document = read_photo_contract(folder)
+
+    assert document.doc_id == "k_002"
+    assert [part.page for part in document.parts] == [1, 2, 3]  # the photo's number
+    assert document.parts[1].text == "7.3. Пеня 0,1% за кожен день прострочення."
+    assert "код [ЄДРПОУ]" in document.text
+    assert "COMPANY" not in document.text
+
+
+def test_the_farmers_own_details_and_reviewer_lists_are_hidden_in_photos_too(
+    tmp_path: Path,
+) -> None:
+    farmer = tmp_path / "farmer_a"
+    folder = photographed(farmer / "k_002", ("1.1. ФГ «Зелений Гай» і Гнатюк підписали.\n",))
+    (farmer / "extra_names.txt").write_text("Гнатюк\n", encoding="utf-8")  # next to the PDFs
+
+    document = read_photo_contract(folder, identity=FarmerIdentity(farm=("ФГ «Зелений Гай»",)))
+
+    assert "Зелений Гай" not in document.text
+    assert "Гнатюк" not in document.text
+
+
+def test_a_page_not_read_yet_says_which_and_what_to_run(tmp_path: Path) -> None:
+    folder = photographed(tmp_path / "farmer_a" / "k_002", (PAGES[0], None, PAGES[2]))
+
+    with pytest.raises(NoTextError, match="k_002: page 2 is not read yet.*transcribe_photos"):
+        read_photo_contract(folder)

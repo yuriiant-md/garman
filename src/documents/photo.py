@@ -69,18 +69,36 @@ def page_photos(folder: Path) -> tuple[Path, ...]:
 
 
 def image_jpeg(path: Path) -> bytes:
-    """The photo as JPEG, its long edge cut to MAX_LONG_EDGE and its shape kept."""
+    """The photo for the model: upright, its long edge cut to MAX_LONG_EDGE, as JPEG."""
+    return _upright(path, MAX_LONG_EDGE).tobytes("jpeg", jpg_quality=JPEG_QUALITY)
+
+
+def image_png(path: Path) -> bytes:
+    """The photo for local OCR: upright, every pixel, lossless. JPEG blurs small type, and on our
+    photos Tesseract found 4 clauses in 31 fewer from it (REPORT.md, stage 3, section 9)."""
+    return _upright(path, None).tobytes("png")
+
+
+def _upright(path: Path, long_edge: int | None) -> pymupdf.Pixmap:
+    """The photo turned upright, its long edge cut to long_edge (None keeps every pixel).
+
+    A phone stores the pixels as the sensor took them, often on their side, and an EXIF tag says
+    how to turn them. A Pixmap ignores the tag; an image opened as a document is turned by it.
+    """
     try:
-        pixmap = pymupdf.Pixmap(path)
+        # Only the pixel count is needed, as the page size below is in points, not pixels; pymupdf
+        # has no cheaper way to it than a decode, which a page photographed once can afford.
+        raw = pymupdf.Pixmap(path)
+        pixels = max(raw.width, raw.height)
+        del raw  # a 12 MP photo decodes to ≈ 36 MB, and the page is decoded again below
+        with pymupdf.open(path) as document:
+            page = document[0]
+            target = pixels if long_edge is None else min(long_edge, pixels)
+            zoom = target / max(page.rect.width, page.rect.height)
+            return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
     # pymupdf's own text names the full path; a bad format is its FzErrorBase, not RuntimeError
     except (pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError):
         raise PhotoError(f"{path.name}: not a readable image") from None
-    if pixmap.alpha:
-        pixmap = pymupdf.Pixmap(pixmap, 0)  # JPEG has no transparency
-    scale = MAX_LONG_EDGE / max(pixmap.width, pixmap.height)
-    if scale < 1:
-        pixmap = pymupdf.Pixmap(pixmap, round(pixmap.width * scale), round(pixmap.height * scale))
-    return pixmap.tobytes("jpeg", jpg_quality=JPEG_QUALITY)
 
 
 class VisionReader:

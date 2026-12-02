@@ -1,4 +1,5 @@
 import base64
+import struct
 from pathlib import Path
 
 import pymupdf
@@ -11,6 +12,7 @@ from src.documents.photo import (
     PhotoError,
     VisionReader,
     image_jpeg,
+    image_png,
     page_photos,
 )
 from src.extraction.prompts import Prompt
@@ -105,6 +107,95 @@ def test_a_broken_image_is_refused_without_naming_its_folder(tmp_path: Path) -> 
 
     with pytest.raises(PhotoError, match="page_1.jpg") as error:
         image_jpeg(path)
+
+    assert "secret_farm" not in str(error.value)
+
+
+ROTATE_90_CLOCKWISE = 6  # EXIF Orientation: how a phone held upright stores its photo
+
+
+def with_orientation(jpeg: bytes, orientation: int) -> bytes:
+    """The JPEG with an EXIF block that holds one tag, Orientation (0x0112), as a phone writes it:
+    the pixels stay as the sensor took them, the tag says how to turn them for viewing."""
+    entry = struct.pack(">HHIHH", 0x0112, 3, 1, orientation, 0)  # SHORT, one value, padded
+    tiff = b"MM\x00\x2a" + struct.pack(">I", 8) + struct.pack(">H", 1) + entry + b"\0\0\0\0"
+    exif = b"Exif\0\0" + tiff
+    return jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + jpeg[2:]
+
+
+def phone_photo(path: Path, width: int, height: int) -> Path:
+    """A page shot upright: stored lying on its side (height × width), turned back by the tag."""
+    sideways = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, height, width), False)
+    sideways.clear_with(255)
+    path.write_bytes(with_orientation(sideways.tobytes("jpeg"), ROTATE_90_CLOCKWISE))
+    return path
+
+
+def banded_photo(path: Path, orientation: int) -> Path:
+    """A 300 × 400 page with a dark band along its top, stored as a phone stores it for this
+    EXIF orientation: 3 upside down, 6 and 8 on their side (6 turns clockwise to view, 8 back)."""
+    width, height = (400, 300) if orientation in (6, 8) else (300, 400)
+    band = {  # where the page's top is stored
+        3: pymupdf.IRect(0, height * 3 // 4, width, height),  # at the bottom
+        6: pymupdf.IRect(0, 0, width // 4, height),  # at the left
+        8: pymupdf.IRect(width * 3 // 4, 0, width, height),  # at the right
+    }[orientation]
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
+    pixmap.clear_with(255)
+    pixmap.set_rect(band, (0, 0, 0))
+    path.write_bytes(with_orientation(pixmap.tobytes("jpeg"), orientation))
+    return path
+
+
+@pytest.mark.parametrize("orientation", [3, 6, 8])
+def test_a_phone_photo_is_turned_by_its_exif_orientation_so_its_top_is_on_top(
+    tmp_path: Path, orientation: int
+) -> None:
+    path = banded_photo(tmp_path / "page_1.jpg", orientation)
+
+    upright = pymupdf.Pixmap(image_jpeg(path))
+
+    assert (upright.width, upright.height) == (300, 400)
+    assert sum(upright.pixel(150, 20)) < 100  # the dark band
+    assert sum(upright.pixel(150, 380)) > 600  # the white page below it
+
+
+def test_a_large_phone_photo_is_turned_before_it_is_scaled(tmp_path: Path) -> None:
+    path = phone_photo(tmp_path / "page_1.jpg", width=3024, height=4032)
+
+    width, height = jpeg_size(image_jpeg(path))
+
+    assert height == MAX_LONG_EDGE
+    assert width == pytest.approx(MAX_LONG_EDGE * 3 / 4, abs=1)
+
+
+def test_a_scan_marked_300_dpi_keeps_its_pixels(tmp_path: Path) -> None:
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 600, 800), False)
+    pixmap.clear_with(255)
+    pixmap.set_dpi(300, 300)  # 800 px at 300 dpi is a page 192 points tall
+    pixmap.save(tmp_path / "page_1.png")
+
+    assert jpeg_size(image_jpeg(tmp_path / "page_1.png")) == (600, 800)
+
+
+def test_for_local_ocr_the_photo_is_upright_full_size_and_lossless(tmp_path: Path) -> None:
+    path = phone_photo(tmp_path / "page_1.jpg", width=3024, height=4032)
+
+    data = image_png(path)
+
+    assert data.startswith(b"\x89PNG")  # JPEG blurs small type, and Tesseract reads less of it
+    assert jpeg_size(data) == (3024, 4032)
+
+
+def test_a_broken_image_for_local_ocr_is_refused_without_naming_its_folder(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "secret_farm" / "page_1.png"
+    path.parent.mkdir()
+    path.write_bytes(b"not an image")
+
+    with pytest.raises(PhotoError, match="page_1.png") as error:
+        image_png(path)
 
     assert "secret_farm" not in str(error.value)
 

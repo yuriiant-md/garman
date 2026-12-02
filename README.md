@@ -688,7 +688,7 @@ scripts/
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
   summarize_agent_runs.py  several task set runs side by side with pass^k, free
-  compare_ocr.py           #32: a vision model against Tesseract on photographed pages; not run yet
+  compare_ocr.py           #32: a vision model against Tesseract on photographed pages; vision won (REPORT.md, stage 3, section 9)
 tests/                     pytest tests: make test
 results/stage1_3/          one folder per launch, named with its start time: a *.jsonl file per configuration (one line per document) and the metrics tables (metrics.md, metrics_by_field.md)
 results/stage1_2/          the same for stage 1.2, on the schema before grades (read with the stage-1 tag)

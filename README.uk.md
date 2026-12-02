@@ -688,7 +688,7 @@ scripts/
   setup_farmers.py         етап 3: копіює договори фермерів у data/raw/farmers/; --only — одного фермера (make agent-demo)
   run_agent_tasks.py       набір задач етапу 3 на справжній моделі: results/stage3/tasks/, платно
   summarize_agent_runs.py  кілька прогонів набору поруч, з pass^k, безплатно
-  compare_ocr.py           #32: модель vision проти Tesseract на сфотографованих сторінках; ще не запускався
+  compare_ocr.py           #32: модель vision проти Tesseract на сфотографованих сторінках; переміг vision (REPORT.md, етап 3, розділ 9)
 tests/                     тести pytest: make test
 results/stage1_3/          по одній папці на запуск з назвою за часом початку: файл *.jsonl на конфігурацію (рядок на документ) і таблиці метрик (metrics.md, metrics_by_field.md)
 results/stage1_2/          те саме для етапу 1.2, на схемі до класів (читати з тегом stage-1)

@@ -16,6 +16,7 @@ results/stage3/photos/<start>/ gets the numbers only, never a contract's text.
 import argparse
 import csv
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -29,7 +30,7 @@ from pathlib import Path
 from src.documents.contract import NoTextError, contract_clauses, contract_document
 from src.documents.masking import mask_parts
 from src.documents.pdf import pdf_pages
-from src.documents.photo import VisionReader, page_photos
+from src.documents.photo import TRANSCRIBE_PROMPT, VisionReader, image_png, page_photos
 from src.extraction.metrics import REFERENCE_DIRS, cost_usd, load_references
 from src.extraction.prompts import load_prompt
 from src.extraction.run import (
@@ -39,11 +40,10 @@ from src.extraction.run import (
     load_prices,
 )
 from src.extraction.sampling import load_sampling
-from src.extraction.scoring import Counts, score_deal
+from src.extraction.scoring import Counts, FieldScore, score_deal
 from src.rag.structure import CLAUSE_REF
 
 MODEL = "haiku-5.5"  # the production model of stage 1 reads the photos too
-TRANSCRIBE_PROMPT = Path("prompts/transcribe_v1.md")
 EXTRACT_PROMPT = Path("prompts/extract_v2.md")  # production (prompts/CHANGELOG.md, v3)
 PHOTOS_DIR = Path("data/raw/photos")
 PROZORRO_RAW = Path("data/raw/prozorro")
@@ -52,6 +52,9 @@ RESULTS_DIR = Path("results/stage3/photos")
 TESSERACT_LANGUAGE = "ukr"
 TESSERACT_TIMEOUT_S = 120
 READERS = ("vision", "tesseract")
+SOFT_HYPHEN = re.compile(r"\xad\s*")  # with the line break after it: the word is one again
+# typographic apostrophes (’ ʼ) and dashes (– —) read as the plain ones
+SAME_CHARACTER = str.maketrans({"’": "'", "ʼ": "'", "–": "-", "—": "-"})
 
 
 @dataclass(frozen=True)
@@ -74,8 +77,14 @@ class Reading:
 
 
 def flat(text: str) -> str:
-    """One form of each character and single spaces: a line break is layout, not an error."""
-    return " ".join(unicodedata.normalize("NFC", text).split())
+    """One form of each character and single spaces: a line break is layout, not an error.
+
+    Typography is not reading either: a soft hyphen splits a word only at a line end, and an
+    apostrophe or a dash typed one way or another is the same text. An ordinary hyphen stays:
+    words such as «форс-мажор» hold one.
+    """
+    joined = SOFT_HYPHEN.sub("", unicodedata.normalize("NFC", text))
+    return " ".join(joined.translate(SAME_CHARACTER).split())
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -148,21 +157,26 @@ def read_with_vision(photos: Sequence[Path]) -> Reading:
 
 
 def read_with_tesseract(photos: Sequence[Path]) -> Reading:
-    """The full-size photo: Tesseract reads small type better from more pixels."""
+    """The full-size photo: Tesseract reads small type better from more pixels. It gets the photo
+    turned upright on stdin, not the file: it ignores the EXIF tag a phone turns its photos by."""
     if shutil.which("tesseract") is None:
         raise SystemExit("tesseract is not installed: brew install tesseract tesseract-lang")
     pages, seconds = [], []
     for photo in photos:
         started = time.perf_counter()
-        done = subprocess.run(
-            ["tesseract", str(photo), "stdout", "-l", TESSERACT_LANGUAGE],
-            capture_output=True,
-            text=True,
-            timeout=TESSERACT_TIMEOUT_S,
-            check=True,
-        )
+        try:
+            done = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", TESSERACT_LANGUAGE],
+                input=image_png(photo),
+                capture_output=True,
+                timeout=TESSERACT_TIMEOUT_S,
+                check=True,
+            )
+        # its own message carries Tesseract's stderr, which may name the photo's folder
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise SystemExit(f"tesseract could not read {photo.name}") from None
         seconds.append(time.perf_counter() - started)
-        pages.append(done.stdout)
+        pages.append(done.stdout.decode("utf-8", errors="replace"))
     return Reading("tesseract", tuple(pages), tuple(seconds))
 
 
@@ -175,18 +189,29 @@ def masked(pages: Sequence[str | None]) -> tuple[str, Counter[str]]:
     return "\n".join(texts), Counter(kind for kind, _ in found)
 
 
+def field_errors(scores: Sequence[FieldScore]) -> dict[str, tuple[str, ...]]:
+    """The names of the fields that went wrong, never their values: results/ holds no contract
+    text."""
+    return {
+        "wrong_fields": tuple(s.field for s in scores if not s.correct and not s.fabricated),
+        "fabricated_fields": tuple(s.field for s in scores if s.fabricated),
+    }
+
+
 def extraction_score(doc_id: str, text: str) -> dict[str, object]:
     """Paid: one extraction with the production model and prompt, scored against golden."""
     golden = load_references(REFERENCE_DIRS)[doc_id].deal
     result = build_extractor(MODEL).extract(
         text, load_prompt(EXTRACT_PROMPT), load_sampling(default_sampling(MODEL))
     )
-    counts = Counts.of(score_deal(golden, result.deal))
+    scores = score_deal(golden, result.deal)
+    counts = Counts.of(scores)
     return {
         "status": result.status,
         "filled_correct": counts.filled_correct,
         "filled": counts.filled,
         "fabricated": counts.fabricated,
+        **field_errors(scores),
         "cost_usd": cost_usd(
             result.input_tokens, result.output_tokens, *load_prices(section=MODEL)
         ),

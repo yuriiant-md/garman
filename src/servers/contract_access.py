@@ -4,6 +4,11 @@ Who asks is fixed when the server starts (farmer_id), never by the model: a tool
 `farmer_id` could be set to anyone's. The folder is the whitelist and the list of owners at once:
 
     <root>/<farmer_id>/<contract_id>.pdf
+    <root>/<farmer_id>/<contract_id>/page_1.jpg, page_1.txt, …   a contract the farmer photographed
+
+A photographed contract is read from the page texts next to its photos, which
+scripts/transcribe_photos.py writes once; the server never calls a model. A contract in both
+forms is read from its PDF.
 
 The model names a contract only by its id. The id is checked against ID_PATTERN before a path is
 built, so "../", an absolute path or a file name never reach the file system. The file must also
@@ -24,14 +29,22 @@ from typing import NamedTuple
 
 from pydantic import BaseModel, ConfigDict
 
-from src.documents.contract import NoTextError, contract_clauses, read_contract
+from src.documents.contract import (
+    NoTextError,
+    contract_clauses,
+    read_contract,
+    read_photo_contract,
+)
 from src.documents.masking import FarmerIdentity
+from src.documents.photo import TEXT_SUFFIX, PhotoError
+from src.rag.documents import Document
 from src.rag.structure import CLAUSE_REF, PREAMBLE_REF, Unit
 
 ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, slashes or spaces
 # "7.3", "10.6.1": the number only, no "п."; [0-9], not \d, which takes Arabic and other digits
 CLAUSE_PATTERN = r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,3}"
-# An additional agreement to a contract is filed as <contract_id>_du<N>.pdf ("додаткова угода"):
+PDF_SUFFIX = ".pdf"
+# An additional agreement to a contract is filed as <contract_id>_du<N> ("додаткова угода"):
 # k_001_du1 changes k_001. The number orders them; the dates are in the text, for the model.
 # 1-99 with no leading zero: du01 next to du1 would make two agreements no. 1.
 AMENDMENT_SUFFIX = r"_du([1-9][0-9]?)"
@@ -162,9 +175,9 @@ class ContractShelf:
         """The farmer's own agreements to the contract, by their number: du2 before du10."""
         pattern = re.compile(re.escape(contract_id) + AMENDMENT_SUFFIX)
         numbered = (
-            (int(match.group(1)), path.stem)
+            (int(match.group(1)), _contract_id(path))
             for path in self._own_files()
-            if (match := pattern.fullmatch(path.stem))
+            if (match := pattern.fullmatch(_contract_id(path)))
         )
         return tuple(stem for _, stem in sorted(numbered))
 
@@ -175,44 +188,66 @@ class ContractShelf:
     # --- the whitelist
 
     def _own_files(self) -> list[Path]:
-        return sorted(
-            path
-            for path in self.folder.glob("*.pdf")
-            if re.fullmatch(ID_PATTERN, path.stem) and self._is_own(path)
-        )
+        """The farmer's contracts, one path each: <id>.pdf, or the <id>/ photo folder."""
+        own = {
+            _contract_id(path): path
+            for path in sorted(self.folder.iterdir(), key=_photos_first)
+            if re.fullmatch(ID_PATTERN, _contract_id(path)) and self._is_own(path)
+        }
+        return [own[contract_id] for contract_id in sorted(own)]
 
     def _is_own(self, path: Path) -> bool:
-        """A regular file right in the farmer's folder, after any symlink is followed."""
+        """A PDF file or a photo folder right in the farmer's folder, after any symlink is
+        followed."""
         try:
             resolved = path.resolve(strict=True)
         except OSError:
             return False
-        return resolved.is_file() and resolved.parent == self.folder.resolve()
+        if resolved.parent != self.folder.resolve():
+            return False
+        return resolved.is_file() if path.suffix == PDF_SUFFIX else resolved.is_dir()
 
     def _path(self, contract_id: str) -> Path:
         if not re.fullmatch(ID_PATTERN, contract_id):
             raise InvalidRequest(f"invalid contract_id {contract_id!r}: expected {ID_PATTERN}")
-        path = self.folder / f"{contract_id}.pdf"
-        if self._is_own(path):
-            return path
-        if path.is_symlink() or self._held_by_another(contract_id):
+        forms = _forms(self.folder, contract_id)
+        for path in forms:
+            if self._is_own(path):
+                return path
+        if any(path.is_symlink() for path in forms) or self._held_by_another(contract_id):
             raise AccessDenied(f"403 access denied: contract {contract_id} is not yours")
         raise NotFound(f"404 not found: you have no contract {contract_id}")
 
     def _held_by_another(self, contract_id: str) -> bool:
+        pdf, photos = _forms(self.root, contract_id)  # their names; checked in each folder
         return any(
-            (folder / f"{contract_id}.pdf").is_file()
+            (folder / pdf.name).is_file() or (folder / photos.name).is_dir()
             for folder in self.root.iterdir()
             if folder.is_dir() and folder.name != self.farmer_id
         )
 
 
+def _forms(folder: Path, contract_id: str) -> tuple[Path, Path]:
+    """Where a contract can be: its PDF first, as a PDF wins over photos of the same contract."""
+    return folder / f"{contract_id}{PDF_SUFFIX}", folder / contract_id
+
+
+def _contract_id(path: Path) -> str:
+    """A PDF's name without .pdf, or a photo folder's whole name: k_2.bak/ is not k_2."""
+    return path.stem if path.suffix == PDF_SUFFIX else path.name
+
+
+def _photos_first(path: Path) -> bool:
+    """A sort key: a PDF comes after the photos of its contract and so replaces them."""
+    return path.suffix == PDF_SUFFIX
+
+
 def _summary(path: Path, identity: FarmerIdentity) -> ContractSummary:
     try:
         clauses = _contents(path, identity).clauses
-        return ContractSummary(contract_id=path.stem, clauses=len(clauses))
+        return ContractSummary(contract_id=_contract_id(path), clauses=len(clauses))
     except UnreadableContract as error:
-        return ContractSummary(contract_id=path.stem, clauses=0, note=str(error))
+        return ContractSummary(contract_id=_contract_id(path), clauses=0, note=str(error))
 
 
 def _preview(unit: Unit) -> str:
@@ -228,19 +263,43 @@ def _cut(text: str, limit: int) -> str:
 
 
 def _contents(path: Path, identity: FarmerIdentity) -> _Contents:
-    return _read(path, path.stat().st_mtime_ns, identity)
+    try:
+        changed_ns = _changed_ns(path)
+    except OSError:  # gone since it was listed: its own text names the path on the server
+        raise UnreadableContract(f"{_contract_id(path)}: the contract cannot be read") from None
+    return _read(path, changed_ns, identity)
+
+
+def _changed_ns(path: Path) -> int:
+    """When the contract last changed: a photo folder changes with a page added, removed or
+    read again."""
+    if not path.is_dir():
+        return path.stat().st_mtime_ns
+    pages = (_page_changed_ns(page) for page in path.glob(f"page_*{TEXT_SUFFIX}"))
+    return max((path.stat().st_mtime_ns, *pages))
+
+
+def _page_changed_ns(page: Path) -> int:
+    """A broken link counts as never changed: read_photo_contract then names its page."""
+    try:
+        return page.stat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 @lru_cache(maxsize=CACHE_SIZE)
-def _read(path: Path, mtime_ns: int, identity: FarmerIdentity) -> _Contents:
-    """The preamble and the numbered clauses, read once; mtime_ns and the identity are in the
+def _read(path: Path, changed_ns: int, identity: FarmerIdentity) -> _Contents:
+    """The preamble and the numbered clauses, read once; changed_ns and the identity are in the
     key: a changed file or a changed identity.yaml is read again."""
     try:
-        document = read_contract(path, doc_id=path.stem, identity=identity)
+        document = _document(path, identity)
     except NoTextError as error:  # ours: names the id, not the path, and says what to do
         raise UnreadableContract(str(error)) from None
-    except (ValueError, RuntimeError):  # pymupdf's own text may name the path on the server
-        raise UnreadableContract(f"{path.stem}: the PDF cannot be read") from None
+    except UnreadableContract:  # a ValueError too, and already worded: kept as it is
+        raise
+    except (ValueError, RuntimeError, OSError):  # their own text may name the path on the server
+        form = "photos" if path.is_dir() else "PDF"
+        raise UnreadableContract(f"{_contract_id(path)}: the {form} cannot be read") from None
     units = contract_clauses(document)
     clauses = tuple(
         _Numbered(unit.ref.removeprefix(CLAUSE_REF), unit)
@@ -249,6 +308,15 @@ def _read(path: Path, mtime_ns: int, identity: FarmerIdentity) -> _Contents:
     )
     preamble = next((unit for unit in units if unit.ref == PREAMBLE_REF), None)
     return _Contents(preamble, clauses)
+
+
+def _document(path: Path, identity: FarmerIdentity) -> Document:
+    if not path.is_dir():
+        return read_contract(path, doc_id=path.stem, identity=identity)
+    try:
+        return read_photo_contract(path, identity=identity)
+    except PhotoError as error:  # a gap or a HEIC: the message names a file, never a folder
+        raise UnreadableContract(f"{path.name}: {error}") from None
 
 
 def clear_cache() -> None:

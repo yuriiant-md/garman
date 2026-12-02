@@ -1,0 +1,133 @@
+{
+  "doc_id": "prozorro_001",
+  "pages": 3,
+  "transcribe_prompt": "v1",
+  "reference_masked": {
+    "EMAIL": 1,
+    "РАХУНОК": 6,
+    "ТЕЛЕФОН": 4,
+    "ІПН": 3,
+    "ПІБ": 4
+  },
+  "readers": [
+    {
+      "reader": "vision",
+      "page_cer": [
+        0.003017160098057703,
+        0.027496700395952485,
+        0.09946140035906642
+      ],
+      "cer": 0.03054764165875277,
+      "clauses_expected": 31,
+      "clauses_found": 31,
+      "lost": [],
+      "invented": [],
+      "masked": {
+        "EMAIL": 4,
+        "РАХУНОК": 6,
+        "ТЕЛЕФОН": 4,
+        "ІПН": 4,
+        "ПІБ": 5
+      },
+      "seconds_per_page": 9.53,
+      "cost_usd": 0.0050113
+    },
+    {
+      "reader": "tesseract",
+      "page_cer": [
+        0.1925325287573072,
+        0.11262648482182139,
+        0.5680430879712747
+      ],
+      "cer": 0.24042418486862932,
+      "clauses_expected": 31,
+      "clauses_found": 23,
+      "lost": [
+        "6.1",
+        "6.2",
+        "7.1",
+        "7.2",
+        "8.1",
+        "8.2",
+        "11.5",
+        "11.7"
+      ],
+      "invented": [],
+      "masked": {
+        "РАХУНОК": 5,
+        "ТЕЛЕФОН": 1,
+        "ІПН": 3,
+        "ПІБ": 3
+      },
+      "seconds_per_page": 3.59,
+      "cost_usd": 0.0
+    }
+  ],
+  "extraction": {
+    "pdf": {
+      "status": "ok",
+      "filled_correct": 18,
+      "filled": 23,
+      "fabricated": 0,
+      "wrong_fields": [
+        "quality.lab",
+        "penalties.payer",
+        "penalties.trigger",
+        "penalties.amount",
+        "penalties.unit",
+        "penalties.cap_pct",
+        "penalties"
+      ],
+      "fabricated_fields": [],
+      "cost_usd": 0.0017363
+    },
+    "vision": {
+      "status": "ok",
+      "filled_correct": 18,
+      "filled": 23,
+      "fabricated": 1,
+      "wrong_fields": [
+        "quality.lab",
+        "penalties.payer",
+        "penalties.trigger",
+        "penalties.amount",
+        "penalties.unit",
+        "penalties.cap_pct",
+        "penalties"
+      ],
+      "fabricated_fields": [
+        "tolerance.pct"
+      ],
+      "cost_usd": 0.0017421000000000001
+    },
+    "tesseract": {
+      "status": "ok",
+      "filled_correct": 8,
+      "filled": 23,
+      "fabricated": 0,
+      "wrong_fields": [
+        "crop",
+        "quantity_t",
+        "price.currency",
+        "price.vat_included",
+        "basis",
+        "penalties.payer",
+        "penalties.trigger",
+        "penalties.amount",
+        "penalties.unit",
+        "penalties.cap_pct",
+        "penalties",
+        "penalties",
+        "grades.grade",
+        "grades.amount_per_t",
+        "grades.indicators.moisture",
+        "grades.indicators.grain_admixture",
+        "grades.indicators.foreign_matter",
+        "grades.indicators.ragweed",
+        "grades.indicators.other"
+      ],
+      "fabricated_fields": [],
+      "cost_usd": 0.0015689
+    }
+  }
+}

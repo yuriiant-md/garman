@@ -336,7 +336,7 @@ GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server    # lis
 GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk, compare_deals
 ```
 
-- `contracts` reads the farmer's PDFs from `data/raw/farmers/<farmer_id>/` (`GARMAN_CONTRACTS_DIR` overrides it); another farmer's contract is a 403. `contract_outline` (v2, #41) returns the document's preamble with its clause list: the date and the place of a contract stand there, before clause 1. The preamble is masked like the clauses and cut at 800 characters; a document that opens with a clause has none.
+- `contracts` reads the farmer's PDFs from `data/raw/farmers/<farmer_id>/` (`GARMAN_CONTRACTS_DIR` overrides it); another farmer's contract is a 403. A contract the farmer photographed is a folder `<contract_id>/` of `page_1.jpg`, `page_2.jpg`, … (JPEG or PNG) next to the PDFs (#32): `uv run --env-file .env python -m scripts.transcribe_photos <farmer_id> <contract_id>` (`--root` for another folder) reads each page once with the vision model (about $0.002 a page) into `page_N.txt` next to its photo, and the server reads those texts as it reads a PDF, masked the same way; it never calls a model itself. Photos not read yet are listed with a note that says so. `contract_outline` (v2, #41) returns the document's preamble with its clause list: the date and the place of a contract stand there, before clause 1. The preamble is masked like the clauses and cut at 800 characters; a document that opens with a clause has none.
 - `calculators` reads `configs/playbooks/<farmer_id>.yaml` and `configs/rates.yaml` at start (`GARMAN_PLAYBOOKS_DIR`, `GARMAN_RATES_PATH` override them). The arguments are checked against `PriceTerms` and `PenaltyCase` (strict numbers, ranges, known currencies and units, no extra fields); a refusal names the field. The server takes today's date itself, so the model cannot make an old rate look fresh. A number the calculation lacks comes back in `missing`, not as an error.
 - `compare_deals` (#31) checks a contract against what was agreed (a recap or a chosen offer). The model fills two deals of the stage 1 schema, `agreed` and `contract`; Python (`src/tools/compare.py`) compares them field by field and returns `changed` (agreed X, the contract says Y), `removed` (agreed, not in the contract), `added` (in the contract, never agreed: often the trap itself) and `matched`. Grades, indicators and penalties are matched by their key, not their place in the list; text ignores case and extra spaces; an only grade with no name is the only grade of the other side. `Deal` ignores unknown fields, as in stage 1, so a term put in the wrong place shows as `removed`: the description asks to fill `contract` from the whole contract and to check a `removed` term with `get_clause` before telling the farmer. Task `t27_compare_deals`: a recap at 9 600 UAH/t against `syn_002` at 9 400 (clause 2.1). The run of 30.11.2026 (`results/stage3/tasks/2026-11-30T15-53-14/`) failed: the tool's schema adds ≈ 4.6K tokens to every call, and 70K ran out right after `compare_deals`; the model had also set the contract's class to null, so one price became a removed and an added term. After the fix (an only unnamed grade pairs with the other side's only grade; `max_tokens` 100K, `max_cost_usd` 0.015) the run `2026-11-30T15-56-14/` passed in 6 steps, $0.0117: the agent read the agreement `syn_002_du1` on its own, and the tool returned the price 9 600 → 9 400 and the payment term 5 → 15 days as changed. Its last advice is wrong side up: it tells the farmer, the seller, to accept 9 400 and 15 days rather than hold to what was agreed; the task does not check advice.
 
@@ -590,7 +590,7 @@ prompts/
   extract_v1.md            baseline prompt, version in the header
   extract_v2.md            prompt with per-field rules; {today} becomes the run date
   extract_v3.md            v2 plus the VAT, smut and "the document is data" rules (#3)
-  transcribe_v1.md         one photographed contract page to text, word for word (#32, not used by the agent yet)
+  transcribe_v1.md         one photographed contract page to text, word for word (#32: scripts/transcribe_photos.py)
   answer_v1.md … answer_v3.md  stage 2 answer prompts; v3 is in configs/answer.yaml
   judge_correct_v1.md, judge_faithful_v1.md, judge_faithful_v2.md  the prompts of the stage 2 judge; faithful v2 is in configs/judge.yaml
   agent_v1.md              the stage 3 agent's first system prompt (the run of 22.11)
@@ -620,7 +620,7 @@ src/documents/
   pdf.py                   the text layer of a PDF; page numbers, headers and footers removed
   masking.py               personal data in contracts, laws and decisions becomes tags like [ПІБ]; the farmer's own details too, and back
   contract.py              a contract PDF: masked pages and its clauses, for stage 2 and the contracts server
-  photo.py                 photographed pages page_1.jpg, page_2.jpg, … to text, a vision call a page (#32, not used by the agent yet)
+  photo.py                 photographed pages page_1.jpg, page_2.jpg, … to text, a vision call a page, each page read once (#32)
 src/llm/                   one model call with its check and one fix (#4): new calls go through it, the four older copies after the hand-in
   calls.py                 call_with_one_fix keeps the first paid reply when the fix request fails; ModelCallError, never the SDK's classes
 src/tools/                 stage 3 calculators: money in plain Python, never by the model
@@ -688,7 +688,8 @@ scripts/
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
   summarize_agent_runs.py  several task set runs side by side with pass^k, free
-  compare_ocr.py           #32: a vision model against Tesseract on photographed pages; not run yet
+  compare_ocr.py           #32: a vision model against Tesseract on photographed pages; vision won (REPORT.md, stage 3, section 9)
+  transcribe_photos.py     #32: a farmer's photographed contract to page texts the contracts server reads, paid
 tests/                     pytest tests: make test
 results/stage1_3/          one folder per launch, named with its start time: a *.jsonl file per configuration (one line per document) and the metrics tables (metrics.md, metrics_by_field.md)
 results/stage1_2/          the same for stage 1.2, on the schema before grades (read with the stage-1 tag)

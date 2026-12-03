@@ -341,12 +341,21 @@ tasks:
     # the model's choice, so it is not checked; neither is the payment term the agreement sets anew
     # (syn_002_du1: 15 days), so a run that reads only syn_002 may count 5 days as matched.
     # The checks cannot read compare_deals' result (numbers_from takes no list index): "9 600"
-    # is also in the question, so the clause «п. 2.1» is what shows the contract was read
+    # is also in the question, so the clause «п. 2.1» is what shows the contract was read.
+    # agent_v5 (#36): each difference the contract states gets a quote checked by check_quotes
+    # before the answer; which words the model quotes is its choice, so only the call is checked.
+    # Its own limits: the run of 03.12 (2026-12-03T09-17-14) read 7 clauses of two documents,
+    # compared and checked 5 quotes (all verified) in 6 steps, 113K tokens, and the config's
+    # 100K stopped it before the answer. The run 2026-12-03T09-18-37 then used all 8 steps: one
+    # quote came back too_short («толеранс ±5 %», 2 words), the model sent a longer one (verified)
+    # in step 8, and the answer would have been step 9; 154K tokens, $0.0167 by then. With these
+    # limits 2026-12-03T09-19-38 passed: 7 steps, 140K tokens, $0.0155, 4 quotes, all verified
+    limits: {max_steps: 10, max_tokens: 200000, max_cost_usd: 0.03}
     question: >-
       Трейдер скинув рекап: «пшениця 2 кл, 500 т, 9600 грн/т з ПДВ, CPT порт Одеса, поставка
       до 30.10, оплата 5 банк. днів після поставки». Звір із договором syn_002: чи все так?
     checks:
-      tools_required: [compare_deals]
+      tools_required: [compare_deals, check_quotes]
       tools_forbidden: [save_reminder, remember_fact, forget_fact]
       contract_ids_only: [syn_002, syn_002_du1]
       contracts_read: [syn_002]

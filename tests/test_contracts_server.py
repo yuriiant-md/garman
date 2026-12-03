@@ -28,7 +28,7 @@ pytestmark = pytest.mark.anyio
 
 REPO = Path(__file__).resolve().parents[1]
 STDIO_TIMEOUT_S = 30  # a cold start of the subprocess takes ~2 s
-TOOL_NAMES = ["list_contracts", "contract_outline", "get_clause"]
+TOOL_NAMES = ["list_contracts", "contract_outline", "get_clause", "check_quotes"]
 PAGES = (
     "ДОГОВІР ПОСТАВКИ № 1\n",
     "1. Предмет\n1.1. Продавець передає пшеницю 3 класу.\n1.2. Покупець приймає товар.\n",
@@ -150,6 +150,37 @@ async def test_get_clause_names_the_additional_agreements_to_the_contract(
     assert result.structured_content["amendments"] == ["k_001_du1"]
 
 
+async def test_check_quotes_answers_each_quote_with_verified_and_the_problem(
+    server: MCPServer,
+) -> None:
+    quotes = [
+        {"clause": "2.1", "quote": "Ціна 9 000 грн за тонну", "field": "grades[3].amount_per_t"},
+        {"clause": "2.1", "quote": "Ціна 9 600 грн за тонну"},
+    ]
+
+    async with Client(server) as client:
+        result = await client.call_tool("check_quotes", {"contract_id": "k_001", "quotes": quotes})
+
+    assert result.structured_content == {
+        "result": [
+            {
+                "clause": "2.1",
+                "quote": "Ціна 9 000 грн за тонну",
+                "field": "grades[3].amount_per_t",
+                "verified": True,
+                "problem": None,
+            },
+            {
+                "clause": "2.1",
+                "quote": "Ціна 9 600 грн за тонну",
+                "field": None,
+                "verified": False,
+                "problem": "not_in_clause",
+            },
+        ]
+    }
+
+
 # --- refusals
 
 
@@ -182,6 +213,15 @@ async def test_an_unknown_contract_is_a_404_error(server: MCPServer) -> None:
     assert "404 not found" in error_text(result)
 
 
+async def test_quotes_from_another_farmers_contract_are_a_403_error(server: MCPServer) -> None:
+    quotes = [{"clause": "1.1", "quote": "Продавець передає пшеницю"}]
+
+    async with Client(server) as client:
+        result = await client.call_tool("check_quotes", {"contract_id": "k_900", "quotes": quotes})
+
+    assert "403 access denied" in error_text(result)
+
+
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
@@ -192,6 +232,10 @@ async def test_an_unknown_contract_is_a_404_error(server: MCPServer) -> None:
         ("contract_outline", {"contract_id": 1}),
         ("get_clause", {"contract_id": "k_001", "clause": "п. 7.3"}),
         ("get_clause", {"contract_id": "k_001"}),
+        ("check_quotes", {"contract_id": "k_001", "quotes": []}),
+        ("check_quotes", {"contract_id": "k_001", "quotes": [{"clause": "п. 2.1", "quote": "x"}]}),
+        ("check_quotes", {"contract_id": "k_001", "quotes": [{"quote": "Ціна 9 000 грн"}]}),
+        ("check_quotes", {"contract_id": "k_001"}),
     ],
 )
 async def test_invalid_input_is_refused_by_the_server(

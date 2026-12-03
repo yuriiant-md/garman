@@ -124,13 +124,13 @@ def make_deal(rng: random.Random, index: int) -> Deal:
     The draws keep their order, so a seed gives the same deal as before grades existed."""
     crop = Crop.WHEAT if rng.random() < 0.9 else None
     quantity_t = rng.choice(QUANTITIES_T) if rng.random() < 0.85 else None
-    tolerance = _tolerance(rng) if rng.random() < 0.5 else None
-    price, amount_per_t = _price(rng) if rng.random() < 0.9 else (None, None)
+    tolerance = make_tolerance(rng) if rng.random() < 0.5 else None
+    price, amount_per_t = make_price(rng) if rng.random() < 0.9 else (None, None)
     basis = rng.choice(GENERATED_BASES) if rng.random() < 0.8 else None
     delivery = _delivery(rng)
-    payment = _payment(rng) if rng.random() < 0.7 else None
-    penalties = _penalties(rng) if rng.random() < 0.45 else None
-    quality, grade = _quality(rng) if rng.random() < 0.55 else (None, GradeTerms())
+    payment = make_payment(rng) if rng.random() < 0.7 else None
+    penalties = make_penalties(rng) if rng.random() < 0.45 else None
+    quality, grade = make_quality(rng) if rng.random() < 0.55 else (None, GradeTerms())
     priced = grade.model_copy(update={"amount_per_t": amount_per_t})
     return Deal(
         crop=crop,
@@ -147,14 +147,14 @@ def make_deal(rng: random.Random, index: int) -> Deal:
     )
 
 
-def _tolerance(rng: random.Random) -> Tolerance:
+def make_tolerance(rng: random.Random) -> Tolerance:
     return Tolerance(
         pct=rng.choice(TOLERANCES_PCT),
         option=rng.choice((Party.BUYER, Party.SELLER)),
     )
 
 
-def _price(rng: random.Random) -> tuple[Price, float]:
+def make_price(rng: random.Random) -> tuple[Price, float]:
     """The shared price terms and the price per tonne that goes to the grade."""
     amount_per_t = rng.choice(WHEAT_PRICES_UAH)
     return Price(currency=Currency.UAH, vat_included=rng.choice((True, False))), amount_per_t
@@ -174,7 +174,7 @@ def _delivery(rng: random.Random) -> Delivery | None:
     return None
 
 
-def _payment(rng: random.Random) -> Payment:
+def make_payment(rng: random.Random) -> Payment:
     return Payment(
         days=rng.choice(PAYMENT_DAYS),
         days_type=rng.choice((DaysType.CALENDAR, DaysType.BANKING)),
@@ -185,12 +185,12 @@ def _payment(rng: random.Random) -> Payment:
     )
 
 
-def _penalties(rng: random.Random) -> list[Penalty]:
+def make_penalties(rng: random.Random) -> list[Penalty]:
     triggers = rng.sample(tuple(PENALTY_PAYER), k=rng.choice((1, 1, 2)))
-    return [_penalty(rng, trigger) for trigger in triggers]
+    return [make_penalty(rng, trigger) for trigger in triggers]
 
 
-def _penalty(rng: random.Random, trigger: PenaltyTrigger) -> Penalty:
+def make_penalty(rng: random.Random, trigger: PenaltyTrigger) -> Penalty:
     unit = rng.choice(PENALTY_UNITS[trigger])
     has_cap = unit == PenaltyUnit.PCT_PER_DAY and rng.random() < 0.6
     return Penalty(
@@ -202,7 +202,7 @@ def _penalty(rng: random.Random, trigger: PenaltyTrigger) -> Penalty:
     )
 
 
-def _quality(rng: random.Random) -> tuple[Quality, GradeTerms]:
+def make_quality(rng: random.Random) -> tuple[Quality, GradeTerms]:
     """The shared lab and the grade with its limits; feed wheat has no protein limit."""
     grade = rng.choice(WHEAT_GRADES)
     protein = rng.choice(PROTEIN_MIN_PCT[grade]) if grade in PROTEIN_MIN_PCT else None

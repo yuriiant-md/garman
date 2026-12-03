@@ -1,0 +1,134 @@
+{
+  "id": "pair_009",
+  "seed": 36,
+  "recap_path": "pair_009_recap.txt",
+  "contract_path": "pair_009_contract.txt",
+  "planted": [
+    {
+      "mutation": "payment_days",
+      "kind": "changed",
+      "field_prefix": "payment.days"
+    }
+  ],
+  "differences": [
+    {
+      "kind": "changed",
+      "field": "payment.days",
+      "agreed": 3,
+      "contract": 5,
+      "clause": "6.1"
+    }
+  ],
+  "agreed": {
+    "crop": "wheat",
+    "quantity_t": 500.0,
+    "tolerance": {
+      "pct": 3.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Миколаїв",
+      "date_from": "2026-11-05",
+      "date_to": "2026-11-10"
+    },
+    "payment": {
+      "days": 3,
+      "days_type": "banking",
+      "trigger": "after_delivery",
+      "vat_after_registration": true
+    },
+    "penalties": [
+      {
+        "payer": "seller",
+        "trigger": "late_delivery",
+        "amount": 5.0,
+        "unit": "one_time_pct"
+      }
+    ],
+    "quality": {
+      "lab": "independent"
+    },
+    "grades": [
+      {
+        "grade": "фураж",
+        "amount_per_t": 8550.0,
+        "indicators": [
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 2.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 09»"
+  },
+  "contract": {
+    "crop": "wheat",
+    "quantity_t": 500.0,
+    "tolerance": {
+      "pct": 3.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Миколаїв",
+      "date_from": "2026-11-05",
+      "date_to": "2026-11-10"
+    },
+    "payment": {
+      "days": 5,
+      "days_type": "banking",
+      "trigger": "after_delivery",
+      "vat_after_registration": true
+    },
+    "penalties": [
+      {
+        "payer": "seller",
+        "trigger": "late_delivery",
+        "amount": 5.0,
+        "unit": "one_time_pct"
+      }
+    ],
+    "quality": {
+      "lab": "independent"
+    },
+    "grades": [
+      {
+        "grade": "фураж",
+        "amount_per_t": 8550.0,
+        "indicators": [
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 2.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 09»"
+  }
+}

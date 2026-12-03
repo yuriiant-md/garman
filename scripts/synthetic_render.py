@@ -109,7 +109,7 @@ def render_conditions(deal: Deal) -> list[str]:
     """Return one Ukrainian line per filled group of Deal values."""
     lines = (
         f"культура: {CROP_NAMES[deal.crop]}" if deal.crop in CROP_NAMES else None,
-        f"обсяг: {_num(deal.quantity_t)} т" if deal.quantity_t is not None else None,
+        f"обсяг: {number_text(deal.quantity_t)} т" if deal.quantity_t is not None else None,
         _tolerance_line(deal.tolerance),
         *_price_lines(deal.price, deal.grades or []),
         f"базис: {deal.basis.value}" if deal.basis else None,
@@ -132,14 +132,14 @@ def describe_missing(path: str) -> str:
     return f"{label} ({path})" if label else path
 
 
-def _num(value: float) -> str:
+def number_text(value: float) -> str:
     return f"{value:g}".replace(".", ",")
 
 
 def _tolerance_line(tolerance: Tolerance | None) -> str | None:
     if tolerance is None:
         return None
-    pct = f" ±{_num(tolerance.pct)}%" if tolerance.pct is not None else ""
+    pct = f" ±{number_text(tolerance.pct)}%" if tolerance.pct is not None else ""
     option = (
         f" на вибір {PARTY_GENITIVE[tolerance.option]}"
         if tolerance.option in PARTY_GENITIVE
@@ -153,14 +153,15 @@ def _price_lines(price: Price | None, grades: list[GradeTerms]) -> tuple[str, ..
     currency = CURRENCY_WORDS.get(price.currency, "") if price else ""
     vat = {True: " з ПДВ", False: " без ПДВ"}.get(price.vat_included, "") if price else ""
     return tuple(
-        f"ціна{_grade_suffix(grade, len(grades))}: {_num(grade.amount_per_t)} {currency}/т{vat}"
+        f"ціна{_grade_suffix(grade, len(grades))}: "
+        f"{number_text(grade.amount_per_t)} {currency}/т{vat}"
         for grade in grades
         if grade.amount_per_t is not None
     )
 
 
 def _grade_suffix(grade: GradeTerms, grades: int) -> str:
-    phrase = _grade_phrase(grade.grade)
+    phrase = grade_phrase(grade.grade)
     return f" ({phrase})" if grades > 1 and phrase else ""
 
 
@@ -177,12 +178,12 @@ def _dates_line(start: date | None, end: date | None) -> str | None:
     if start and end and (start.month, start.year) == (end.month, end.year):
         return f"строк поставки: {start.day}–{end.day} {MONTHS_GENITIVE[start.month - 1]} {end.year}"
     if start and end:
-        return f"строк поставки: {_day_month(start)} – {_day_month(end)} {end.year}"
+        return f"строк поставки: {day_month(start)} – {day_month(end)} {end.year}"
     single = start or end
-    return f"строк поставки: {_day_month(single)} {single.year}" if single else None
+    return f"строк поставки: {day_month(single)} {single.year}" if single else None
 
 
-def _day_month(day: date) -> str:
+def day_month(day: date) -> str:
     return f"{day.day} {MONTHS_GENITIVE[day.month - 1]}"
 
 
@@ -195,7 +196,7 @@ def _payment_lines(payment: Payment | None) -> tuple[str | None, ...]:
 
 
 def _payment_terms_line(payment: Payment) -> str | None:
-    period = _days_phrase(payment)
+    period = days_phrase(payment)
     if payment.trigger == PaymentTrigger.PREPAYMENT:
         terms = f"передоплата {period} з дати рахунку" if period else "передоплата"
     else:
@@ -205,7 +206,7 @@ def _payment_terms_line(payment: Payment) -> str | None:
     return f"оплата: {terms}" if terms else None
 
 
-def _days_phrase(payment: Payment) -> str:
+def days_phrase(payment: Payment) -> str:
     if payment.days is None:
         return ""
     kind = DAYS_TYPE_WORDS.get(payment.days_type)
@@ -216,20 +217,20 @@ def _penalty_line(penalty: Penalty) -> str:
     kind = "штраф" if penalty.unit == PenaltyUnit.ONE_TIME_PCT else "пеня"
     event = PENALTY_EVENTS.get(penalty.trigger, "порушення умов")
     payer = PARTY_NOMINATIVE.get(penalty.payer, "винна сторона")
-    cap = f", але не більше {_num(penalty.cap_pct)}%" if penalty.cap_pct is not None else ""
-    return f"{kind}: за {event} {payer} сплачує {_penalty_size(penalty)}{cap}"
+    cap = f", але не більше {number_text(penalty.cap_pct)}%" if penalty.cap_pct is not None else ""
+    return f"{kind}: за {event} {payer} сплачує {penalty_size(penalty)}{cap}"
 
 
-def _penalty_size(penalty: Penalty) -> str:
+def penalty_size(penalty: Penalty) -> str:
     amount = penalty.amount or 0
     if penalty.unit == PenaltyUnit.NBU_RATE_MULTIPLE:
-        rate = NBU_RATES.get(amount, f"{_num(amount)}-кратної облікової ставки НБУ")
+        rate = NBU_RATES.get(amount, f"{number_text(amount)}-кратної облікової ставки НБУ")
         return f"пеню в розмірі {rate} за кожен день прострочення"
     if penalty.unit == PenaltyUnit.ONE_TIME_PCT:
-        return f"штраф {_num(amount)}% від вартості партії"
+        return f"штраф {number_text(amount)}% від вартості партії"
     if penalty.unit == PenaltyUnit.PCT_PER_DAY:
-        return f"{_num(amount)}% від суми за кожен день прострочення"
-    return f"{_num(amount)}%"
+        return f"{number_text(amount)}% від суми за кожен день прострочення"
+    return f"{number_text(amount)}%"
 
 
 def _quality_line(quality: Quality | None, grades: list[GradeTerms]) -> str | None:
@@ -243,18 +244,18 @@ def _quality_line(quality: Quality | None, grades: list[GradeTerms]) -> str | No
 
 def _grade_parts(grade: GradeTerms) -> tuple[str | None, ...]:
     """The class, then each percent limit the checker knows: "протеїн не менше 11%"."""
-    return _grade_phrase(grade.grade), *(
+    return grade_phrase(grade.grade), *(
         _limit(f"{INDICATOR_WORDS[item.name]} {LIMIT_WORDS[item.limit]}", item.value)
         for item in grade.indicators or []
         if item.name in INDICATOR_WORDS and item.unit == IndicatorUnit.PCT
     )
 
 
-def _grade_phrase(grade: str | None) -> str | None:
+def grade_phrase(grade: str | None) -> str | None:
     if grade is None:
         return None
     return "фуражна" if grade == FEED_GRADE else f"{grade} клас"
 
 
 def _limit(label: str, value: float | None) -> str | None:
-    return f"{label} {_num(value)}%" if value is not None else None
+    return f"{label} {number_text(value)}%" if value is not None else None

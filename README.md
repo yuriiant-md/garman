@@ -575,6 +575,7 @@ data/
   texts/                   the 48 texts the models get
   synthetic/               golden Deal and "dirtiness" parameters of each synthetic text
   synthetic_contracts/     stage 3: contracts written for the injection and version tasks, and their farmer's identity.yaml (make farmers)
+  pairs/                   stage 3 (#36): 20 recap/contract pairs with differences known by construction, and the contract template
   golden/                  golden deals of the Prozorro and own contracts + RULES.md
   prozorro_sources.csv     which Prozorro tender each contract comes from
   own_sources.csv          which PDF and contract number each own contract comes from
@@ -686,6 +687,7 @@ scripts/
   calibrate_judge.py       the manual marks against judge.jsonl: calibration.md, free
   check_golden.py          validates the golden labels
   render_contracts.py      stage 3: data/synthetic_contracts/*.txt to PDF in data/raw/synthetic_contracts/
+  generate_pairs.py        #36: recap/contract pairs in data/pairs/ (+ pair_render.py), free
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
   summarize_agent_runs.py  several task set runs side by side with pass^k, free

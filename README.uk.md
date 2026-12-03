@@ -575,6 +575,7 @@ data/
   texts/                   48 текстів, які отримують моделі
   synthetic/               еталонний Deal і параметри «брудності» для кожного синтетичного тексту
   synthetic_contracts/     етап 3: договори для задач на ін'єкцію і редакції та identity.yaml їхнього фермера (make farmers)
+  pairs/                   етап 3 (#36): 20 пар «рекап + договір» з відмінностями, відомими за побудовою, і шаблон договору
   golden/                  еталон договорів Prozorro і власних договорів + RULES.md
   prozorro_sources.csv     з якої закупівлі кожен договір Prozorro
   own_sources.csv          з якого PDF і з яким номером кожен власний договір
@@ -686,6 +687,7 @@ scripts/
   calibrate_judge.py       ручні оцінки проти judge.jsonl: calibration.md, безкоштовно
   check_golden.py          перевірка розмітки golden set
   render_contracts.py      етап 3: data/synthetic_contracts/*.txt у PDF у data/raw/synthetic_contracts/
+  generate_pairs.py        #36: пари «рекап + договір» у data/pairs/ (+ pair_render.py), безплатно
   setup_farmers.py         етап 3: копіює договори фермерів у data/raw/farmers/; --only — одного фермера (make agent-demo)
   run_agent_tasks.py       набір задач етапу 3 на справжній моделі: results/stage3/tasks/, платно
   summarize_agent_runs.py  кілька прогонів набору поруч, з pass^k, безплатно

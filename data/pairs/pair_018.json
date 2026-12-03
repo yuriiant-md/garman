@@ -1,0 +1,158 @@
+{
+  "id": "pair_018",
+  "seed": 36,
+  "recap_path": "pair_018_recap.txt",
+  "contract_path": "pair_018_contract.txt",
+  "planted": [
+    {
+      "mutation": "tolerance_pct",
+      "kind": "changed",
+      "field_prefix": "tolerance.pct"
+    },
+    {
+      "mutation": "payment_days",
+      "kind": "changed",
+      "field_prefix": "payment.days"
+    }
+  ],
+  "differences": [
+    {
+      "kind": "changed",
+      "field": "tolerance.pct",
+      "agreed": 5.0,
+      "contract": 3.0,
+      "clause": "1.2"
+    },
+    {
+      "kind": "changed",
+      "field": "payment.days",
+      "agreed": 14,
+      "contract": 7,
+      "clause": "6.1"
+    }
+  ],
+  "agreed": {
+    "crop": "wheat",
+    "quantity_t": 100.0,
+    "tolerance": {
+      "pct": 5.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": false
+    },
+    "basis": "FCA",
+    "delivery": {
+      "place": "Полтава",
+      "date_from": "2026-12-08",
+      "date_to": "2026-12-12"
+    },
+    "payment": {
+      "days": 14,
+      "days_type": "banking",
+      "trigger": "after_documents"
+    },
+    "penalties": [
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 0.2,
+        "unit": "pct_per_day",
+        "cap_pct": 5.0
+      }
+    ],
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "3",
+        "amount_per_t": 9250.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 11.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 13.5,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 18»"
+  },
+  "contract": {
+    "crop": "wheat",
+    "quantity_t": 100.0,
+    "tolerance": {
+      "pct": 3.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": false
+    },
+    "basis": "FCA",
+    "delivery": {
+      "place": "Полтава",
+      "date_from": "2026-12-08",
+      "date_to": "2026-12-12"
+    },
+    "payment": {
+      "days": 7,
+      "days_type": "banking",
+      "trigger": "after_documents"
+    },
+    "penalties": [
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 0.2,
+        "unit": "pct_per_day",
+        "cap_pct": 5.0
+      }
+    ],
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "3",
+        "amount_per_t": 9250.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 11.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 13.5,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 18»"
+  }
+}

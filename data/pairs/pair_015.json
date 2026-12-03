@@ -1,0 +1,143 @@
+{
+  "id": "pair_015",
+  "seed": 36,
+  "recap_path": "pair_015_recap.txt",
+  "contract_path": "pair_015_contract.txt",
+  "planted": [
+    {
+      "mutation": "penalty_removed",
+      "kind": "removed",
+      "field_prefix": "penalties[late_payment/buyer]"
+    }
+  ],
+  "differences": [
+    {
+      "kind": "removed",
+      "field": "penalties[late_payment/buyer].amount",
+      "agreed": 2.0,
+      "contract": null,
+      "clause": null
+    },
+    {
+      "kind": "removed",
+      "field": "penalties[late_payment/buyer].unit",
+      "agreed": "nbu_rate_multiple",
+      "contract": null,
+      "clause": null
+    }
+  ],
+  "agreed": {
+    "crop": "wheat",
+    "quantity_t": 1000.0,
+    "tolerance": {
+      "pct": 10.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "EXW",
+    "delivery": {
+      "place": "Одеса",
+      "date_from": "2026-12-02",
+      "date_to": "2026-12-04"
+    },
+    "payment": {
+      "days": 5,
+      "days_type": "banking",
+      "trigger": "prepayment"
+    },
+    "penalties": [
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 2.0,
+        "unit": "nbu_rate_multiple"
+      }
+    ],
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "3",
+        "amount_per_t": 9550.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 11.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 15»"
+  },
+  "contract": {
+    "crop": "wheat",
+    "quantity_t": 1000.0,
+    "tolerance": {
+      "pct": 10.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "EXW",
+    "delivery": {
+      "place": "Одеса",
+      "date_from": "2026-12-02",
+      "date_to": "2026-12-04"
+    },
+    "payment": {
+      "days": 5,
+      "days_type": "banking",
+      "trigger": "prepayment"
+    },
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "3",
+        "amount_per_t": 9550.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 11.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 15»"
+  }
+}

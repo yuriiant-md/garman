@@ -17,17 +17,22 @@ resolve inside the farmer's own folder: a symlink out of it is denied like anoth
 The text is masked before it leaves the server (src/documents/masking.py), and the farmer's own
 details from identity.yaml in the same folder are masked first, under tags of their own (#7).
 
+check_quotes tells whether each quote the model took for a difference is word for word in the
+clause it names (#36): against the same masked text get_clause gives, so a quote holds a tag such
+as [ЄДРПОУ], never the masked value.
+
 403 for another farmer's contract, 404 for one that is nowhere. The two differ so that the agent
 can tell the farmer why it cannot answer (#24); the cost is that a 403 says such a contract exists.
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import Annotated, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.documents.contract import (
     NoTextError,
@@ -39,6 +44,7 @@ from src.documents.masking import FarmerIdentity
 from src.documents.photo import TEXT_SUFFIX, PhotoError
 from src.rag.documents import Document
 from src.rag.structure import CLAUSE_REF, PREAMBLE_REF, Unit
+from src.tools.quotes import QuoteProblem, quote_problem
 
 ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, slashes or spaces
 # "7.3", "10.6.1": the number only, no "п."; [0-9], not \d, which takes Arabic and other digits
@@ -55,6 +61,8 @@ PREAMBLE_CHARS = 800
 # Contracts kept read: a farmer has a handful. list_contracts reads every one of them, so a shelf
 # of more than CACHE_SIZE is read again in full on each list (deferred: review M2 of #22).
 CACHE_SIZE = 32
+MAX_QUOTES = 20  # in one check_quotes call: a difference or two per term of a deal
+MAX_QUOTE_CHARS = 500  # a sentence or two of a clause; a longer one is a whole clause, not a quote
 
 
 class InvalidRequest(ValueError):
@@ -108,6 +116,23 @@ class Clause(_Model):
     amendments: tuple[str, ...] = ()
 
 
+class QuoteRequest(_Model):
+    """A quote the model took from a clause, and the difference it stands for."""
+
+    clause: Annotated[str, Field(pattern=f"^{CLAUSE_PATTERN}$")]
+    quote: Annotated[str, Field(max_length=MAX_QUOTE_CHARS)]
+    field: Annotated[str | None, Field(max_length=200)] = None  # e.g. "payment.days"
+
+
+class QuoteCheck(_Model):
+    clause: str
+    quote: str
+    field: str | None = None
+    verified: bool
+    # no_clause: the contract has no such clause; the others: src/tools/quotes.py
+    problem: QuoteProblem | Literal["no_clause"] | None = None
+
+
 class _Numbered(NamedTuple):
     number: str  # "7.3", from the ref "п. 7.3"
     unit: Unit
@@ -159,17 +184,26 @@ class ContractShelf:
     def clause(self, contract_id: str, number: str) -> Clause:
         if not re.fullmatch(CLAUSE_PATTERN, number):
             raise InvalidRequest(f"invalid clause {number!r}: expected a number such as 7.3")
-        for item in _contents(self._path(contract_id), self.identity).clauses:
-            if item.number == number:
-                return Clause(
-                    contract_id=contract_id,
-                    number=number,
-                    section=item.unit.section,
-                    pages=item.unit.pages,
-                    text=item.unit.text,
-                    amendments=self._amendments(contract_id),
-                )
-        raise NotFound(f"404 not found: no clause {number} in contract {contract_id}")
+        unit = _first(_contents(self._path(contract_id), self.identity).clauses, number)
+        if unit is None:
+            raise NotFound(f"404 not found: no clause {number} in contract {contract_id}")
+        return Clause(
+            contract_id=contract_id,
+            number=number,
+            section=unit.section,
+            pages=unit.pages,
+            text=unit.text,
+            amendments=self._amendments(contract_id),
+        )
+
+    def check_quotes(
+        self, contract_id: str, quotes: Sequence[QuoteRequest]
+    ) -> tuple[QuoteCheck, ...]:
+        """Each quote against the text of the clause it names, in the order given."""
+        if not 1 <= len(quotes) <= MAX_QUOTES:
+            raise InvalidRequest(f"{len(quotes)} quotes: send 1 to {MAX_QUOTES} in one call")
+        clauses = _contents(self._path(contract_id), self.identity).clauses
+        return tuple(_check(request, _first(clauses, request.clause)) for request in quotes)
 
     def _amendments(self, contract_id: str) -> tuple[str, ...]:
         """The farmer's own agreements to the contract, by their number: du2 before du10."""
@@ -225,6 +259,23 @@ class ContractShelf:
             for folder in self.root.iterdir()
             if folder.is_dir() and folder.name != self.farmer_id
         )
+
+
+def _first(clauses: Sequence[_Numbered], number: str) -> Unit | None:
+    """The clause with this number; when a contract writes a number twice, the first one, so
+    check_quotes reads the clause get_clause showed the model."""
+    return next((item.unit for item in clauses if item.number == number), None)
+
+
+def _check(request: QuoteRequest, clause: Unit | None) -> QuoteCheck:
+    problem = "no_clause" if clause is None else quote_problem(request.quote, clause.text)
+    return QuoteCheck(
+        clause=request.clause,
+        quote=request.quote,
+        field=request.field,
+        verified=problem is None,
+        problem=problem,
+    )
 
 
 def _forms(folder: Path, contract_id: str) -> tuple[Path, Path]:

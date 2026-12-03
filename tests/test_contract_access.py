@@ -4,11 +4,13 @@ from pathlib import Path
 
 import pymupdf
 import pytest
+from pydantic import ValidationError
 
 from src.documents import contract
 from src.documents.masking import FarmerIdentity
 from src.servers import contract_access
 from src.servers.contract_access import (
+    MAX_QUOTES,
     PREAMBLE_CHARS,
     PREVIEW_CHARS,
     AccessDenied,
@@ -18,6 +20,8 @@ from src.servers.contract_access import (
     InvalidRequest,
     NotFound,
     OutlineItem,
+    QuoteCheck,
+    QuoteRequest,
     UnreadableContract,
 )
 from tests.test_documents_contract import photographed
@@ -625,3 +629,112 @@ def test_a_broken_page_link_repaired_with_an_old_file_is_read_again(
     [summary] = [s for s in shelf.contracts() if s.contract_id == "k_003"]
 
     assert (summary.clauses, summary.note) == (2, None)
+
+
+# --- check_quotes: is each quote word for word in its clause (#36)
+
+
+def _quote(clause: str, quote: str, field: str | None = None) -> QuoteRequest:
+    return QuoteRequest(clause=clause, quote=quote, field=field)
+
+
+def test_a_quote_copied_from_its_clause_is_verified(shelf: ContractShelf) -> None:
+    checks = shelf.check_quotes(
+        "k_001", [_quote("2.1", "Ціна 9 000 грн", "grades[3].amount_per_t")]
+    )
+
+    assert checks == (
+        QuoteCheck(
+            clause="2.1",
+            quote="Ціна 9 000 грн",
+            field="grades[3].amount_per_t",
+            verified=True,
+        ),
+    )
+
+
+def test_each_quote_gets_its_own_answer_in_order(shelf: ContractShelf) -> None:
+    checks = shelf.check_quotes(
+        "k_001",
+        [
+            _quote("2.2", "Пеня 0,1% за кожен день"),
+            _quote("2.1", "Ціна 9 600 грн за тонну"),  # not what the clause says
+            _quote("2.2", "Ціна 9 000 грн за тонну"),  # the words of another clause
+            _quote("9.9", "Ціна 9 000 грн за тонну"),  # no such clause
+            _quote("2.1", "за тонну"),  # two words prove nothing
+        ],
+    )
+
+    assert [(check.verified, check.problem) for check in checks] == [
+        (True, None),
+        (False, "not_in_clause"),
+        (False, "not_in_clause"),
+        (False, "no_clause"),
+        (False, "too_short"),
+    ]
+
+
+def test_a_quote_is_checked_against_the_masked_text_the_model_read(
+    shelf: ContractShelf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        contract, "pdf_pages", lambda path: ("1.1. Продавець ТОВ «Агро», код 12345678.\n",)
+    )
+
+    checks = shelf.check_quotes(
+        "k_001",
+        [_quote("1.1", "ТОВ «Агро», код [ЄДРПОУ]"), _quote("1.1", "ТОВ «Агро», код 12345678")],
+    )
+
+    assert [check.verified for check in checks] == [True, False]
+
+
+def test_a_clause_number_written_twice_is_checked_against_the_clause_get_clause_returns(
+    shelf: ContractShelf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a clause over MAX_CHARS is split into its subclauses; a scan can number two of them 1.1.1
+    filler = "Сторони діють добросовісно. " * 60
+    page = (
+        "1.1. Ціна та оплата.\n"
+        f"1.1.1. Ціна 9 000 грн за тонну. {filler}\n"
+        f"1.1.1. Ціна 9 600 грн за тонну. {filler}\n"
+        "1.2. Покупець приймає товар.\n"
+    )
+    monkeypatch.setattr(contract, "pdf_pages", lambda path: (page,))
+    cited = shelf.clause("k_001", "1.1.1").text
+
+    checks = shelf.check_quotes(
+        "k_001", [_quote("1.1.1", "Ціна 9 000 грн"), _quote("1.1.1", "Ціна 9 600 грн")]
+    )
+
+    assert "9 000" in cited
+    assert [check.verified for check in checks] == [True, False]
+
+
+def test_quotes_from_another_farmers_contract_are_denied_with_403(
+    shelf: ContractShelf, reads: list[str]
+) -> None:
+    with pytest.raises(AccessDenied, match="403"):
+        shelf.check_quotes("k_900", [_quote("1.1", "Продавець передає пшеницю")])
+    assert reads == []
+
+
+def test_quotes_from_an_unknown_contract_are_not_found_with_404(shelf: ContractShelf) -> None:
+    with pytest.raises(NotFound, match="404"):
+        shelf.check_quotes("k_404", [_quote("1.1", "Продавець передає пшеницю")])
+
+
+@pytest.mark.parametrize("count", [0, MAX_QUOTES + 1])
+def test_no_quotes_or_too_many_in_one_call_is_an_invalid_request(
+    shelf: ContractShelf, count: int
+) -> None:
+    quotes = [_quote("1.1", "Продавець передає пшеницю")] * count
+
+    with pytest.raises(InvalidRequest, match="quotes"):
+        shelf.check_quotes("k_001", quotes)
+
+
+@pytest.mark.parametrize("clause", ["п. 2.1", "2", "2.1 ", ""])
+def test_a_quote_names_its_clause_by_the_number_only(clause: str) -> None:
+    with pytest.raises(ValidationError):
+        _quote(clause, "Ціна 9 000 грн")

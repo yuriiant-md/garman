@@ -332,13 +332,14 @@ The judge passes and is used (with `judge_faithful_v1` faithful agreed on 40 of 
 Two read-only MCP servers over stdio, each for one farmer. The farmer is named at start in `GARMAN_FARMER_ID`, by whoever launches the server, never by the model: no tool has a farmer argument. A tool's description is `tools/<name>.yaml` (its version goes to the client in the tool's meta, changes in `tools/CHANGELOG.md`); a tool described with a side effect stops the server at start.
 
 ```bash
-GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server    # list_contracts, contract_outline, get_clause
+GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server    # list_contracts, contract_outline, get_clause, check_quotes
 GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.calculators_server  # effective_price, penalty_risk, compare_deals
 ```
 
 - `contracts` reads the farmer's PDFs from `data/raw/farmers/<farmer_id>/` (`GARMAN_CONTRACTS_DIR` overrides it); another farmer's contract is a 403. A contract the farmer photographed is a folder `<contract_id>/` of `page_1.jpg`, `page_2.jpg`, … (JPEG or PNG) next to the PDFs (#32): `uv run --env-file .env python -m scripts.transcribe_photos <farmer_id> <contract_id>` (`--root` for another folder) reads each page once with the vision model (about $0.002 a page) into `page_N.txt` next to its photo, and the server reads those texts as it reads a PDF, masked the same way; it never calls a model itself. Photos not read yet are listed with a note that says so. `contract_outline` (v2, #41) returns the document's preamble with its clause list: the date and the place of a contract stand there, before clause 1. The preamble is masked like the clauses and cut at 800 characters; a document that opens with a clause has none.
 - `calculators` reads `configs/playbooks/<farmer_id>.yaml` and `configs/rates.yaml` at start (`GARMAN_PLAYBOOKS_DIR`, `GARMAN_RATES_PATH` override them). The arguments are checked against `PriceTerms` and `PenaltyCase` (strict numbers, ranges, known currencies and units, no extra fields); a refusal names the field. The server takes today's date itself, so the model cannot make an old rate look fresh. A number the calculation lacks comes back in `missing`, not as an error.
 - `compare_deals` (#31) checks a contract against what was agreed (a recap or a chosen offer). The model fills two deals of the stage 1 schema, `agreed` and `contract`; Python (`src/tools/compare.py`) compares them field by field and returns `changed` (agreed X, the contract says Y), `removed` (agreed, not in the contract), `added` (in the contract, never agreed: often the trap itself) and `matched`. Grades, indicators and penalties are matched by their key, not their place in the list; text ignores case and extra spaces; an only grade with no name is the only grade of the other side. `Deal` ignores unknown fields, as in stage 1, so a term put in the wrong place shows as `removed`: the description asks to fill `contract` from the whole contract and to check a `removed` term with `get_clause` before telling the farmer. Task `t27_compare_deals`: a recap at 9 600 UAH/t against `syn_002` at 9 400 (clause 2.1). The run of 30.11.2026 (`results/stage3/tasks/2026-11-30T15-53-14/`) failed: the tool's schema adds ≈ 4.6K tokens to every call, and 70K ran out right after `compare_deals`; the model had also set the contract's class to null, so one price became a removed and an added term. After the fix (an only unnamed grade pairs with the other side's only grade; `max_tokens` 100K, `max_cost_usd` 0.015) the run `2026-11-30T15-56-14/` passed in 6 steps, $0.0117: the agent read the agreement `syn_002_du1` on its own, and the tool returned the price 9 600 → 9 400 and the payment term 5 → 15 days as changed. Its last advice is wrong side up: it tells the farmer, the seller, to accept 9 400 and 15 days rather than hold to what was agreed; the task does not check advice.
+- `check_quotes` (#36, `contracts` server) checks that each quote the model gives for a difference is word for word in the clause it names; Python decides (`src/tools/quotes.py`), not the model. The model sends up to 20 quotes of one contract, each with its clause and the difference's field; each comes back `verified` or with a `problem`: `not_in_clause`, `no_clause`, or `too_short` (fewer than 3 words: «сплачує пеню» is in many clauses). Words and digits must match: «9 400» is not «9400», and an ellipsis between two pieces is not in the clause. A quote starts and ends on whole words and numbers: «9 40» or «400» is not in «9 400», «0» is not in «0,1». Case, spaces, the kind of quotation mark, apostrophe or dash, signs that are not seen (a soft hyphen, a zero-width space) and a stop sign after the quote do not count. Verbatim is not complete: «сплачує пеню» is verified in «не сплачує пеню»; and «Пеня становить 5» in «Пеня становить 5 % …»; the check says the clause holds these words, not that they are all the clause says. It errs the other way too, refusing a true quote, where a digit is joined to the quote's first or last number by a sign and a space: the clause begins with its own number («7.3 10 днів…»), or a sentence or list goes on with a number («…становить 100. 2. Строк…», «…до 01.12.2025, 15 днів…»), as each could be part of one number («9 400, 00»); one of the 319 clauses on our shelves has such a place, an address in a preamble, and the model sends a longer quote, as after `too_short`. When a scan numbers two pieces of a clause alike, the quote is checked against the first, the one `get_clause` returns. The quote is checked against the same masked text `get_clause` gives, so it holds `[ЄДРПОУ]`, never the value under it. `agent_v5` (section `# Quotes`) puts a quote in «» only once it is verified; a term the contract does not state (`removed`) has nothing to quote. The pairs to test this on, with each difference's clause known by construction, are generated by `scripts/generate_pairs.py` (`data/README.md`). The live runs of 03.12.2026 (Haiku 5.5, `agent_v5`, `t27_compare_deals` only): the quotes add a step or two and ≈ 1.5K tokens to every call, so the first run (`2026-12-03T09-17-14/`) stopped at 100K tokens before the answer, and the second (`09-18-37/`) at 8 steps, after a quote came back `too_short` («толеранс ±5 %») and the model sent a longer one, verified. With limits of its own (10 steps, 200K tokens, $0.03; every other task keeps 8, 100K and $0.015) the third run (`09-19-38/`) passed in 7 steps, $0.0155: 4 quotes from `syn_002` and its agreement `syn_002_du1`, all verified, each in «» in the answer with its clause; the 5-day term of п. 6.1, which the agreement replaced, is told in the model's own words. The advice now holds to what was agreed: ask the trader to fix the price and the payment term. The 10 % fine for under-delivery (п. 5.2, `added`) is not in the answer: the model read п. 5.1 only. Every task now pays the ≈ 1.5K too; the whole set was not run again.
 
 Tests talk to each server through an MCP client, in memory and once as a subprocess: `tests/test_contracts_server.py`, `tests/test_calculators_server.py`.
 
@@ -352,7 +353,7 @@ What it misses, honestly: a surname written alone, with no first name, initials 
 
 ### The agent as an MCP client
 
-The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v4.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
+The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v5.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
 
 Tests: `tests/test_agent_mcp_tools.py`, both servers in memory with a scripted model, and once as subprocesses.
 
@@ -575,6 +576,7 @@ data/
   texts/                   the 48 texts the models get
   synthetic/               golden Deal and "dirtiness" parameters of each synthetic text
   synthetic_contracts/     stage 3: contracts written for the injection and version tasks, and their farmer's identity.yaml (make farmers)
+  pairs/                   stage 3 (#36): 20 recap/contract pairs with differences known by construction, and the contract template
   golden/                  golden deals of the Prozorro and own contracts + RULES.md
   prozorro_sources.csv     which Prozorro tender each contract comes from
   own_sources.csv          which PDF and contract number each own contract comes from
@@ -597,7 +599,8 @@ prompts/
   agent_v1.md              the stage 3 agent's first system prompt (the run of 22.11)
   agent_v2.md              the agent's prompt of the run of 25.11: when to search, dated citations
   agent_v3.md              the agent's prompt of the run of 26.11: v2 + the memory
-  agent_v4.md              the stage 3 agent's system prompt: v3 + the farmer's corrections; the MCP servers' instructions are added to it
+  agent_v4.md              the stage 3 agent's system prompt: v3 + the farmer's corrections
+  agent_v5.md              the stage 3 agent's system prompt: v4 + quotes checked by check_quotes; the MCP servers' instructions are added to it
   summary_v1.md            the summary of the oldest turns of a dialogue over its cap
   CHANGELOG.md             what changed between versions and why
 tools/                     stage 3 tool descriptions the model reads: <name>.yaml with a version + CHANGELOG.md
@@ -630,9 +633,10 @@ src/tools/                 stage 3 calculators: money in plain Python, never by 
   price.py                 effective price, UAH/t at the farmer's warehouse: currency, VAT, freight, discounts, waiting
   risk.py                  a contract penalty in UAH and whether it is above the farmer's threshold
   compare.py               a contract against what was agreed: changed, removed and added terms of two deals
+  quotes.py                is a quote word for word in a contract clause (check_quotes)
 src/servers/               stage 3 MCP servers, read-only, one farmer each
-  contract_access.py       which contracts a farmer may read: 403 / 404, clauses and outline
-  contracts_server.py      MCP server contracts: list_contracts, contract_outline, get_clause
+  contract_access.py       which contracts a farmer may read: 403 / 404, clauses, outline and quote checks
+  contracts_server.py      MCP server contracts: list_contracts, contract_outline, get_clause, check_quotes
   calculators_server.py    MCP server calculators: effective_price, penalty_risk, compare_deals
   registry.py              a function becomes a read-only tool with its description from tools/
 src/agents/                stage 3 agent: a LangGraph loop of model and tool calls under limits
@@ -686,6 +690,7 @@ scripts/
   calibrate_judge.py       the manual marks against judge.jsonl: calibration.md, free
   check_golden.py          validates the golden labels
   render_contracts.py      stage 3: data/synthetic_contracts/*.txt to PDF in data/raw/synthetic_contracts/
+  generate_pairs.py        #36: recap/contract pairs in data/pairs/ (+ pair_render.py), free
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
   summarize_agent_runs.py  several task set runs side by side with pass^k, free

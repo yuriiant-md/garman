@@ -1,0 +1,170 @@
+{
+  "id": "pair_010",
+  "seed": 36,
+  "recap_path": "pair_010_recap.txt",
+  "contract_path": "pair_010_contract.txt",
+  "planted": [
+    {
+      "mutation": "price",
+      "kind": "changed",
+      "field_prefix": "grades[2].amount_per_t"
+    },
+    {
+      "mutation": "protein",
+      "kind": "changed",
+      "field_prefix": "grades[2].indicators[protein/min]"
+    }
+  ],
+  "differences": [
+    {
+      "kind": "changed",
+      "field": "grades[2].amount_per_t",
+      "agreed": 9350.0,
+      "contract": 9250.0,
+      "clause": "2.1"
+    },
+    {
+      "kind": "changed",
+      "field": "grades[2].indicators[protein/min].value",
+      "agreed": 12.0,
+      "contract": 12.5,
+      "clause": "4.1"
+    }
+  ],
+  "agreed": {
+    "crop": "wheat",
+    "quantity_t": 250.0,
+    "tolerance": {
+      "pct": 5.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": false
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Полтава",
+      "date_from": "2026-11-21",
+      "date_to": "2026-11-28"
+    },
+    "payment": {
+      "days": 7,
+      "days_type": "banking",
+      "trigger": "prepayment"
+    },
+    "penalties": [
+      {
+        "payer": "seller",
+        "trigger": "under_delivery",
+        "amount": 10.0,
+        "unit": "one_time_pct"
+      },
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 0.5,
+        "unit": "pct_per_day",
+        "cap_pct": 20.0
+      }
+    ],
+    "quality": {
+      "lab": "independent"
+    },
+    "grades": [
+      {
+        "grade": "2",
+        "amount_per_t": 9350.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 12.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 10»"
+  },
+  "contract": {
+    "crop": "wheat",
+    "quantity_t": 250.0,
+    "tolerance": {
+      "pct": 5.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": false
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Полтава",
+      "date_from": "2026-11-21",
+      "date_to": "2026-11-28"
+    },
+    "payment": {
+      "days": 7,
+      "days_type": "banking",
+      "trigger": "prepayment"
+    },
+    "penalties": [
+      {
+        "payer": "seller",
+        "trigger": "under_delivery",
+        "amount": 10.0,
+        "unit": "one_time_pct"
+      },
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 0.5,
+        "unit": "pct_per_day",
+        "cap_pct": 20.0
+      }
+    ],
+    "quality": {
+      "lab": "independent"
+    },
+    "grades": [
+      {
+        "grade": "2",
+        "amount_per_t": 9250.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 12.5,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 14.0,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 10»"
+  }
+}

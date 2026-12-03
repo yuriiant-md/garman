@@ -1,4 +1,5 @@
-"""MCP server `contracts`: one farmer's contracts, read-only, over stdio.
+"""MCP server `contracts`: one farmer's contracts, read-only, over stdio; check_quotes
+checks the model's quotes from them word for word (#36).
 
     GARMAN_FARMER_ID=farmer_a uv run python -m src.servers.contracts_server
 
@@ -31,6 +32,7 @@ from src.documents.masking import IDENTITY_NAME, load_identity
 from src.servers.contract_access import (
     CLAUSE_PATTERN,
     ID_PATTERN,
+    MAX_QUOTES,
     AccessDenied,
     Clause,
     ContractShelf,
@@ -38,6 +40,8 @@ from src.servers.contract_access import (
     InvalidRequest,
     NotFound,
     Outline,
+    QuoteCheck,
+    QuoteRequest,
     UnreadableContract,
 )
 from src.servers.registry import register_read_only
@@ -51,6 +55,7 @@ SERVER_NAME = "garman-contracts"
 INSTRUCTIONS = (
     "Договори одного фермера, лише читання. Фермера задано при запуску сервера. "
     "Порядок: list_contracts → contract_outline → get_clause. "
+    "Цитату з договору, перш ніж навести її фермеру в лапках, перевір check_quotes. "
     "На 403 не шукай обхідних шляхів: поясни фермеру, що це не його договір."
 )
 REFUSALS = (InvalidRequest, AccessDenied, NotFound, UnreadableContract)
@@ -60,6 +65,10 @@ ContractId = Annotated[
 ]
 ClauseNumber = Annotated[
     str, Field(pattern=f"^{CLAUSE_PATTERN}$", description='номер пункту без "п.", "7.3"')
+]
+Quotes = Annotated[
+    list[QuoteRequest],
+    Field(min_length=1, max_length=MAX_QUOTES, description="цитати одного договору"),
 ]
 
 logger = logging.getLogger(__name__)
@@ -80,8 +89,12 @@ def build_server(shelf: ContractShelf, *, tools_dir: Path = TOOLS_DIR) -> MCPSer
         with _refusals_for_the_model(shelf):
             return shelf.clause(contract_id, clause)
 
+    def check_quotes(contract_id: ContractId, quotes: Quotes) -> tuple[QuoteCheck, ...]:
+        with _refusals_for_the_model(shelf):
+            return shelf.check_quotes(contract_id, quotes)
+
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
-    for func in (list_contracts, contract_outline, get_clause):
+    for func in (list_contracts, contract_outline, get_clause, check_quotes):
         register_read_only(server, func, tools_dir)
     return server
 

@@ -48,7 +48,7 @@ TOOLS_DIR = REPO / "tools"
 PROMPTS = REPO / "prompts"
 CALL_TIMEOUT_S = 5
 STDIO_TIMEOUT_S = 30  # two cold subprocess starts take ~1.5 s
-CONTRACT_TOOLS = ("list_contracts", "contract_outline", "get_clause")
+CONTRACT_TOOLS = ("list_contracts", "contract_outline", "get_clause", "check_quotes")
 CALCULATOR_TOOLS = ("effective_price", "penalty_risk", "compare_deals")
 PAGES = (
     "ДОГОВІР ПОСТАВКИ № 1\n",
@@ -159,6 +159,26 @@ def test_a_result_is_the_servers_structured_answer_as_json(connection: McpConnec
     assert "\n" not in result  # compact: the model pays for every space
 
 
+def test_the_agent_checks_its_quotes_through_the_contracts_server(
+    connection: McpConnection,
+) -> None:
+    quotes = [{"clause": "2.2", "quote": "Пеня 0,1% за кожен день", "field": "penalties"}]
+
+    result = by_name(connection, "check_quotes").run({"contract_id": "k_001", "quotes": quotes})
+
+    assert json.loads(result) == {
+        "result": [
+            {
+                "clause": "2.2",
+                "quote": "Пеня 0,1% за кожен день",
+                "field": "penalties",
+                "verified": True,
+                "problem": None,
+            }
+        ]
+    }
+
+
 def test_a_calculator_answer_keeps_ukrainian_letters_readable(connection: McpConnection) -> None:
     result = by_name(connection, "effective_price").run(
         {
@@ -229,6 +249,10 @@ REAL_CALLS: tuple[tuple[str, dict[str, JsonValue]], ...] = (
     ("list_contracts", {}),
     ("contract_outline", {"contract_id": "k_001"}),
     ("get_clause", {"contract_id": "k_001", "clause": "2.2"}),
+    (
+        "check_quotes",
+        {"contract_id": "k_001", "quotes": [{"clause": "2.2", "quote": "Пеня 0,1% за кожен"}]},
+    ),
     (
         "effective_price",
         {"terms": {"crop": "wheat", "amount_per_t": 9000, "currency": "UAH", "place": "Село"}},
@@ -551,6 +575,16 @@ def test_the_agent_prompt_v4_keeps_every_rule_of_v3_and_adds_the_corrections() -
     assert v4.startswith(v3.rstrip())  # v4 = v3 + a section: no rule of v3 changed
     for must in ("# Farmer corrections", "Read it again", "cite the clause"):
         assert must in v4
+
+
+def test_the_agent_prompt_v5_keeps_every_rule_of_v4_and_adds_the_quotes() -> None:
+    v4 = load_prompt(PROMPTS / "agent_v4.md").text
+    v5 = load_prompt(PROMPTS / "agent_v5.md")
+
+    assert v5.version == "v5"
+    assert v5.text.startswith(v4.rstrip())  # v5 = v4 + a section: no rule of v4 changed
+    for must in ("# Quotes", "check_quotes", "verified: true", "`removed`", "without quotation"):
+        assert must in v5.text
 
 
 # --- a server that lists its tools in pages

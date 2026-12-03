@@ -1,0 +1,156 @@
+{
+  "id": "pair_016",
+  "seed": 36,
+  "recap_path": "pair_016_recap.txt",
+  "contract_path": "pair_016_contract.txt",
+  "planted": [
+    {
+      "mutation": "payment_days",
+      "kind": "changed",
+      "field_prefix": "payment.days"
+    },
+    {
+      "mutation": "tolerance_pct",
+      "kind": "changed",
+      "field_prefix": "tolerance.pct"
+    }
+  ],
+  "differences": [
+    {
+      "kind": "changed",
+      "field": "tolerance.pct",
+      "agreed": 5.0,
+      "contract": 3.0,
+      "clause": "1.2"
+    },
+    {
+      "kind": "changed",
+      "field": "payment.days",
+      "agreed": 7,
+      "contract": 10,
+      "clause": "6.1"
+    }
+  ],
+  "agreed": {
+    "crop": "wheat",
+    "quantity_t": 250.0,
+    "tolerance": {
+      "pct": 5.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Миколаїв",
+      "date_from": "2026-12-02",
+      "date_to": "2026-12-07"
+    },
+    "payment": {
+      "days": 7,
+      "days_type": "calendar",
+      "trigger": "after_delivery"
+    },
+    "penalties": [
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 1.0,
+        "unit": "nbu_rate_multiple"
+      }
+    ],
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "4",
+        "amount_per_t": 9600.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 10.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 13.5,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 16»"
+  },
+  "contract": {
+    "crop": "wheat",
+    "quantity_t": 250.0,
+    "tolerance": {
+      "pct": 3.0,
+      "option": "seller"
+    },
+    "price": {
+      "currency": "UAH",
+      "vat_included": true
+    },
+    "basis": "DAP",
+    "delivery": {
+      "place": "Миколаїв",
+      "date_from": "2026-12-02",
+      "date_to": "2026-12-07"
+    },
+    "payment": {
+      "days": 10,
+      "days_type": "calendar",
+      "trigger": "after_delivery"
+    },
+    "penalties": [
+      {
+        "payer": "buyer",
+        "trigger": "late_payment",
+        "amount": 1.0,
+        "unit": "nbu_rate_multiple"
+      }
+    ],
+    "quality": {
+      "lab": "seller"
+    },
+    "grades": [
+      {
+        "grade": "4",
+        "amount_per_t": 9600.0,
+        "indicators": [
+          {
+            "name": "protein",
+            "limit": "min",
+            "value": 10.0,
+            "unit": "pct"
+          },
+          {
+            "name": "moisture",
+            "limit": "max",
+            "value": 13.5,
+            "unit": "pct"
+          },
+          {
+            "name": "foreign_matter",
+            "limit": "max",
+            "value": 1.0,
+            "unit": "pct"
+          }
+        ]
+      }
+    ],
+    "buyer": "ТОВ «Агро Пара 16»"
+  }
+}

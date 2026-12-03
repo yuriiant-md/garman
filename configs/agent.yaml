@@ -9,6 +9,8 @@ limits:
   # Each call starts with ≈ 14.7K tokens of prompt and tool specs (agent_v3 and the profile
   # tools added ≈ 2K to the 7.6K of 25.11; agent_v4 ≈ 250 more, plus the farmer's corrections
   # when there are any, see memory.feedback; compare_deals and its Deal schema ≈ 4.6K more, #31),
+  # agent_v5 and check_quotes ≈ 1.5K more, 16.5K in all (#36; t27, which also checks quotes,
+  # has limits of its own in configs/agent_tasks.yaml),
   # so an honest request of 5 calls takes ≈ 80-85K; 50K stopped t04 on 26.11, 70K stopped t27
   # on 30.11 after its 5th call. On Haiku 5.5 (0.1 / 0.5 USD per 1M) 100K tokens cost ≈ 0.01 USD,
   # so max_tokens stops first under max_cost_usd. max_cost_usd guards a dearer model: on gpt-4o

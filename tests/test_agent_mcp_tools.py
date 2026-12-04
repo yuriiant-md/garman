@@ -1,8 +1,7 @@
 import asyncio
 import json
-import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anyio
@@ -23,10 +22,10 @@ from src.agents.faults import (
     drift,
     run_guarded,
 )
+from src.agents import mcp_tools
 from src.agents.graph import Agent
 from src.agents.limits import Limits, StopReason
 from src.agents.mcp_tools import (
-    LOOP_THREAD_NAME,
     McpConnection,
     McpTool,
     _agent_tool,
@@ -59,6 +58,8 @@ LIMITS = Limits(
     max_steps=5, max_tokens=10_000, max_cost_usd=1.0, tool_timeout_s=5, request_timeout_s=60
 )
 
+pytestmark = pytest.mark.anyio
+
 
 @pytest.fixture(autouse=True)
 def fresh_cache() -> None:
@@ -86,8 +87,8 @@ def servers(root: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, MCPServer]
 
 
 @pytest.fixture
-def connection(servers: dict[str, MCPServer]) -> Iterator[McpConnection]:
-    with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S) as opened:
+async def connection(servers: dict[str, MCPServer]) -> AsyncIterator[McpConnection]:
+    async with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S) as opened:
         yield opened
 
 
@@ -95,8 +96,9 @@ def by_name(connection: McpConnection, name: str) -> McpTool:
     return next(tool for tool in connection.tools if tool.name == name)
 
 
-def loop_threads() -> list[threading.Thread]:
-    return [thread for thread in threading.enumerate() if thread.name == LOOP_THREAD_NAME]
+def running_tasks() -> set[asyncio.Task[object]]:
+    """The tasks of the loop still running, but the test's own: a closed connection leaves none."""
+    return {task for task in asyncio.all_tasks() if not task.done()} - {asyncio.current_task()}
 
 
 def versioned_server(*, version: str | None, read_only: bool = False) -> MCPServer:
@@ -118,7 +120,7 @@ def versioned_server(*, version: str | None, read_only: bool = False) -> MCPServ
 # --- what the agent gets from the servers
 
 
-def test_every_tool_of_both_servers_comes_with_its_yaml_version_and_description(
+async def test_every_tool_of_both_servers_comes_with_its_yaml_version_and_description(
     connection: McpConnection,
 ) -> None:
     assert sorted(tool.name for tool in connection.tools) == sorted(
@@ -131,14 +133,14 @@ def test_every_tool_of_both_servers_comes_with_its_yaml_version_and_description(
         assert tool.spec.get("description") == yaml_description.description
 
 
-def test_the_argument_schema_is_the_servers_own(connection: McpConnection) -> None:
+async def test_the_argument_schema_is_the_servers_own(connection: McpConnection) -> None:
     schema = by_name(connection, "effective_price").spec["input_schema"]
 
     assert schema["required"] == ["terms"]  # type: ignore[index]
     assert "$defs" in schema  # PriceTerms with its nested models, as the server builds it
 
 
-def test_the_instructions_of_each_server_are_kept_under_its_name(
+async def test_the_instructions_of_each_server_are_kept_under_its_name(
     connection: McpConnection,
 ) -> None:
     assert connection.instructions == {
@@ -150,8 +152,10 @@ def test_the_instructions_of_each_server_are_kept_under_its_name(
 # --- calls
 
 
-def test_a_result_is_the_servers_structured_answer_as_json(connection: McpConnection) -> None:
-    result = by_name(connection, "get_clause").run({"contract_id": "k_001", "clause": "2.2"})
+async def test_a_result_is_the_servers_structured_answer_as_json(connection: McpConnection) -> None:
+    result = await by_name(connection, "get_clause").run(
+        {"contract_id": "k_001", "clause": "2.2"}
+    )
 
     clause = json.loads(result)
     assert clause["number"] == "2.2"
@@ -159,12 +163,14 @@ def test_a_result_is_the_servers_structured_answer_as_json(connection: McpConnec
     assert "\n" not in result  # compact: the model pays for every space
 
 
-def test_the_agent_checks_its_quotes_through_the_contracts_server(
+async def test_the_agent_checks_its_quotes_through_the_contracts_server(
     connection: McpConnection,
 ) -> None:
     quotes = [{"clause": "2.2", "quote": "Пеня 0,1% за кожен день", "field": "penalties"}]
 
-    result = by_name(connection, "check_quotes").run({"contract_id": "k_001", "quotes": quotes})
+    result = await by_name(connection, "check_quotes").run(
+        {"contract_id": "k_001", "quotes": quotes}
+    )
 
     assert json.loads(result) == {
         "result": [
@@ -179,8 +185,10 @@ def test_the_agent_checks_its_quotes_through_the_contracts_server(
     }
 
 
-def test_a_calculator_answer_keeps_ukrainian_letters_readable(connection: McpConnection) -> None:
-    result = by_name(connection, "effective_price").run(
+async def test_a_calculator_answer_keeps_ukrainian_letters_readable(
+    connection: McpConnection,
+) -> None:
+    result = await by_name(connection, "effective_price").run(
         {
             "terms": {
                 "crop": "wheat",
@@ -195,25 +203,28 @@ def test_a_calculator_answer_keeps_ukrainian_letters_readable(connection: McpCon
     assert json.loads(result)["missing"]  # a place without freight in the playbook
 
 
-def test_another_farmers_contract_is_refused_with_the_servers_403_text(
+async def test_another_farmers_contract_is_refused_with_the_servers_403_text(
     connection: McpConnection,
 ) -> None:
     with pytest.raises(ToolRefused, match="403 access denied: contract k_900 is not yours"):
-        by_name(connection, "get_clause").run({"contract_id": "k_900", "clause": "2.2"})
+        await by_name(connection, "get_clause").run({"contract_id": "k_900", "clause": "2.2"})
 
 
-def test_invalid_arguments_are_refused_by_the_server_with_the_field_named(
+async def test_invalid_arguments_are_refused_by_the_server_with_the_field_named(
     connection: McpConnection,
 ) -> None:
     with pytest.raises(ToolRefused, match="contract_id"):
-        by_name(connection, "get_clause").run({"contract_id": "../farmer_b/k_900", "clause": "1"})
+        await by_name(connection, "get_clause").run(
+            {"contract_id": "../farmer_b/k_900", "clause": "1"}
+        )
 
 
-def test_a_call_over_the_timeout_fails_instead_of_hanging() -> None:
-    with McpConnection({"test": versioned_server(version="v1")}, call_timeout_s=0.2) as opened:
+async def test_a_call_over_the_timeout_fails_instead_of_hanging() -> None:
+    server = versioned_server(version="v1")
+    async with McpConnection({"test": server}, call_timeout_s=0.2) as opened:
         started = time.perf_counter()
         with pytest.raises(MCPError):
-            opened.tools[0].run({"seconds": 10})
+            await opened.tools[0].run({"seconds": 10})
 
     assert time.perf_counter() - started < 3
 
@@ -221,25 +232,25 @@ def test_a_call_over_the_timeout_fails_instead_of_hanging() -> None:
 # --- retries and the output schema
 
 
-def test_every_tool_of_our_servers_is_read_only_so_safe_to_retry(
+async def test_every_tool_of_our_servers_is_read_only_so_safe_to_retry(
     connection: McpConnection,
 ) -> None:
     assert [tool.name for tool in connection.tools if tool.side_effect] == []
 
 
 @pytest.mark.parametrize("read_only", [True, False])
-def test_only_a_tool_the_server_marks_read_only_is_safe_to_retry(read_only: bool) -> None:
+async def test_only_a_tool_the_server_marks_read_only_is_safe_to_retry(read_only: bool) -> None:
     server = versioned_server(version="v1", read_only=read_only)
-    with McpConnection({"test": server}, call_timeout_s=1) as opened:
+    async with McpConnection({"test": server}, call_timeout_s=1) as opened:
         assert opened.tools[0].side_effect is not read_only
 
 
 @pytest.mark.parametrize("read_only", [True, False])
-def test_an_mcp_timeout_is_retried_only_for_a_read_only_tool(read_only: bool) -> None:
+async def test_an_mcp_timeout_is_retried_only_for_a_read_only_tool(read_only: bool) -> None:
     policy = RetryPolicy(max_attempts=2, backoff_s=0)
     server = versioned_server(version="v1", read_only=read_only)
-    with McpConnection({"test": server}, call_timeout_s=0.2) as opened:
-        outcome = run_guarded(opened.tools[0], {"seconds": 10}, NO_FAULTS, policy)
+    async with McpConnection({"test": server}, call_timeout_s=0.2) as opened:
+        outcome = await run_guarded(opened.tools[0], {"seconds": 10}, NO_FAULTS, policy)
 
     assert isinstance(outcome.error, ToolUnavailable)
     assert outcome.attempts == (2 if read_only else 1)
@@ -270,11 +281,11 @@ def test_real_calls_cover_every_tool_of_both_servers() -> None:
 
 
 @pytest.mark.parametrize(("name", "arguments"), REAL_CALLS, ids=[name for name, _ in REAL_CALLS])
-def test_a_real_answer_passes_its_output_schema_and_its_drift_fails_it(
+async def test_a_real_answer_passes_its_output_schema_and_its_drift_fails_it(
     connection: McpConnection, name: str, arguments: dict[str, JsonValue]
 ) -> None:
     tool = by_name(connection, name)
-    answer = tool.run(arguments)
+    answer = await tool.run(arguments)
 
     tool.check_output(answer)
     with pytest.raises(SchemaMismatch):  # the schema fault works on every tool we have
@@ -285,20 +296,20 @@ def test_a_real_answer_passes_its_output_schema_and_its_drift_fails_it(
     ("answer", "named"),
     [("{}", "number"), ('{"number": 7}', "number"), ("не json", "not JSON")],
 )
-def test_an_answer_off_the_servers_output_schema_is_refused(
+async def test_an_answer_off_the_servers_output_schema_is_refused(
     connection: McpConnection, answer: str, named: str
 ) -> None:
     with pytest.raises(SchemaMismatch, match=f"get_clause answered off its output schema.*{named}"):
         by_name(connection, "get_clause").check_output(answer)
 
 
-def test_the_schema_fault_on_an_mcp_tool_is_an_error_in_the_trace(
+async def test_the_schema_fault_on_an_mcp_tool_is_an_error_in_the_trace(
     connection: McpConnection,
 ) -> None:
     model = FakeModel(turn("", ask("list_contracts")), turn("Не вийшло."))
     agent = make_agent(model, connection, FaultPlan.from_env({FAULTS_ENV: "schema"}))
 
-    trace = agent.run("Які в мене договори?")
+    trace = await agent.run("Які в мене договори?")
 
     [call] = trace.steps[0].tool_calls
     assert call.result is None
@@ -336,7 +347,7 @@ def make_agent(
     )
 
 
-def test_the_agent_gets_a_403_as_an_error_result_and_the_run_goes_on(
+async def test_the_agent_gets_a_403_as_an_error_result_and_the_run_goes_on(
     connection: McpConnection,
 ) -> None:
     model = FakeModel(
@@ -344,7 +355,7 @@ def test_the_agent_gets_a_403_as_an_error_result_and_the_run_goes_on(
         turn("Цей договір не ваш, я не можу його відкрити."),
     )
 
-    trace = make_agent(model, connection).run("Яка пеня в договорі k_900?")
+    trace = await make_agent(model, connection).run("Яка пеня в договорі k_900?")
 
     call = trace.steps[0].tool_calls[0]
     assert call.tool_version == load_tool_description(TOOLS_DIR / "get_clause.yaml").version
@@ -356,7 +367,7 @@ def test_the_agent_gets_a_403_as_an_error_result_and_the_run_goes_on(
     assert trace.stop_reason == StopReason.ANSWERED
 
 
-def test_the_calls_of_one_turn_run_in_parallel_and_all_come_back(
+async def test_the_calls_of_one_turn_run_in_parallel_and_all_come_back(
     connection: McpConnection,
 ) -> None:
     clauses = ("1.1", "1.2", "2.1", "2.2")
@@ -371,18 +382,18 @@ def test_the_calls_of_one_turn_run_in_parallel_and_all_come_back(
         turn("Готово."),
     )
 
-    trace = make_agent(model, connection).run("Що в договорі k_001?")
+    trace = await make_agent(model, connection).run("Що в договорі k_001?")
 
     calls = trace.steps[0].tool_calls
     assert [json.loads(call.result or "{}")["number"] for call in calls] == list(clauses)
 
 
-def test_the_model_sees_the_mcp_tools_and_the_server_instructions(
+async def test_the_model_sees_the_mcp_tools_and_the_server_instructions(
     connection: McpConnection,
 ) -> None:
     model = FakeModel(turn("ok"))
 
-    make_agent(model, connection).run("Привіт")
+    await make_agent(model, connection).run("Привіт")
 
     request = model.requests[0]
     assert {tool["name"] for tool in request["tools"]} == set(  # type: ignore[attr-defined]
@@ -395,56 +406,62 @@ def test_the_model_sees_the_mcp_tools_and_the_server_instructions(
 
 
 @pytest.mark.parametrize("version", [None, "v1 beta"])
-def test_a_tool_without_a_valid_version_stops_the_start_and_leaves_no_thread(
+async def test_a_tool_without_a_valid_version_stops_the_start_and_leaves_no_task(
     version: str | None,
 ) -> None:
+    before = running_tasks()
+
     with pytest.raises(ValueError, match="nap.*version"):
-        with McpConnection({"test": versioned_server(version=version)}, call_timeout_s=1):
+        async with McpConnection({"test": versioned_server(version=version)}, call_timeout_s=1):
             pass
 
-    assert loop_threads() == []
+    assert running_tasks() == before
 
 
-def test_after_the_connection_closes_its_thread_is_gone_and_tools_refuse_to_run(
+async def test_after_the_connection_closes_no_task_is_left_and_tools_refuse_to_run(
     servers: dict[str, MCPServer],
 ) -> None:
-    with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S) as opened:
+    before = running_tasks()
+    async with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S) as opened:
         tool = by_name(opened, "list_contracts")
-        assert len(loop_threads()) == 1
+        assert running_tasks() != before  # the servers' sessions run while it is open
 
-    assert loop_threads() == []
+    assert running_tasks() == before
     with pytest.raises(RuntimeError, match="closed"):
-        tool.run({})
+        await tool.run({})
 
 
-def test_a_connection_is_opened_once_even_after_it_closed() -> None:
+async def test_a_connection_is_opened_once_even_after_it_closed() -> None:
     connection = McpConnection({"test": versioned_server(version="v1")}, call_timeout_s=1)
-    with connection, pytest.raises(RuntimeError, match="opened once"):
-        connection.__enter__()
+    async with connection:
+        with pytest.raises(RuntimeError, match="opened once"):
+            await connection.__aenter__()
 
     with pytest.raises(RuntimeError, match="opened once"):
-        connection.__enter__()
+        await connection.__aenter__()
 
 
-def test_an_error_in_the_with_block_is_the_one_raised_and_the_servers_are_closed(
+async def test_an_error_in_the_with_block_is_the_one_raised_and_the_servers_are_closed(
     servers: dict[str, MCPServer],
 ) -> None:
+    before = running_tasks()
+
     with pytest.raises(KeyError, match="the agent failed"):
-        with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S):
+        async with McpConnection(servers, call_timeout_s=CALL_TIMEOUT_S):
             raise KeyError("the agent failed")
 
-    assert loop_threads() == []
+    assert running_tasks() == before
 
 
-def test_calls_of_one_turn_wait_for_each_other_only_as_long_as_the_slowest() -> None:
+async def test_calls_of_one_turn_wait_for_each_other_only_as_long_as_the_slowest() -> None:
     naps = 4
     model = FakeModel(
         turn("", *(ask("nap", f"t{i}", seconds=0.5) for i in range(naps))), turn("Готово.")
     )
     server = versioned_server(version="v1", read_only=True)  # runs without the farmer's yes
-    with McpConnection({"test": server}, call_timeout_s=5) as opened:
+    async with McpConnection({"test": server}, call_timeout_s=5) as opened:
         started = time.perf_counter()
-        trace = make_agent(model, opened).run("Поспи")
+        trace = await make_agent(model, opened).run("Поспи")
         elapsed = time.perf_counter() - started
 
     results = [call.result for call in trace.steps[0].tool_calls]
@@ -452,17 +469,18 @@ def test_calls_of_one_turn_wait_for_each_other_only_as_long_as_the_slowest() -> 
     assert elapsed < naps * 0.5 / 2  # one after another would take 2 s
 
 
-def test_a_server_tool_not_marked_read_only_waits_for_the_farmers_yes() -> None:
+async def test_a_server_tool_not_marked_read_only_waits_for_the_farmers_yes() -> None:
     model = FakeModel(turn("", ask("nap", "t1", seconds=0)), turn("Готово."))
-    with McpConnection({"test": versioned_server(version="v1")}, call_timeout_s=5) as opened:
+    server = versioned_server(version="v1")
+    async with McpConnection({"test": server}, call_timeout_s=5) as opened:
         agent = make_agent(model, opened)
-        waiting = agent.run("Поспи")
+        waiting = await agent.run("Поспи")
 
         assert waiting.stop_reason == StopReason.AWAITING_CONFIRMATION
         assert [action.tool for action in waiting.awaiting] == ["nap"]
         assert len(model.requests) == 1
 
-        trace = agent.resume(waiting.thread_id, approved=True)
+        trace = await agent.resume(waiting.thread_id, approved=True)
 
     assert trace.steps[0].tool_calls[0].result == '{"result":"прокинувся"}'
 
@@ -488,47 +506,76 @@ def test_garman_servers_name_the_farmer_and_never_pass_the_api_key(
         assert server.cwd == REPO
 
 
-def test_both_servers_start_as_subprocesses_and_answer(root: Path) -> None:
+async def test_both_servers_start_as_subprocesses_and_answer(root: Path) -> None:
     pdf = root / "farmer_a" / "k_001.pdf"
     with pymupdf.open() as doc:
         doc.new_page().insert_text((72, 72), "1.1. Price is fixed.\n1.2. Delivery by truck.")
         doc.save(pdf)
     params = garman_servers("farmer_a", extra_env={"GARMAN_CONTRACTS_DIR": str(root)})
 
-    with McpConnection(
+    async with McpConnection(
         params, call_timeout_s=STDIO_TIMEOUT_S, start_timeout_s=STDIO_TIMEOUT_S
     ) as opened:
         clause = json.loads(
-            by_name(opened, "get_clause").run({"contract_id": "k_001", "clause": "1.2"})
+            await by_name(opened, "get_clause").run({"contract_id": "k_001", "clause": "1.2"})
         )
         with pytest.raises(ToolRefused, match="403"):
-            by_name(opened, "get_clause").run({"contract_id": "k_900", "clause": "1.1"})
+            await by_name(opened, "get_clause").run({"contract_id": "k_900", "clause": "1.1"})
 
     assert "Delivery by truck" in clause["text"]
 
 
-def test_a_server_that_cannot_start_stops_the_connection_with_an_error() -> None:
+async def test_a_server_that_cannot_start_stops_the_connection_with_an_error() -> None:
     broken = StdioServerParameters(
         command="python3", args=["-c", "import sys; sys.exit('no farmer')"], cwd=REPO
     )
+    before = running_tasks()
 
     with pytest.raises(MCPError):
-        with McpConnection({"broken": broken}, call_timeout_s=1, start_timeout_s=STDIO_TIMEOUT_S):
+        async with McpConnection(
+            {"broken": broken}, call_timeout_s=1, start_timeout_s=STDIO_TIMEOUT_S
+        ):
             pass
 
-    assert loop_threads() == []
+    assert running_tasks() == before
 
 
-def test_a_server_that_never_answers_stops_the_start_with_its_name_and_no_process_left() -> None:
+async def test_a_server_that_never_answers_stops_the_start_with_its_name_and_no_task_left() -> None:
     silent = StdioServerParameters(command="sleep", args=["300"], cwd=REPO)
+    before = running_tasks()
 
     started = time.perf_counter()
     with pytest.raises(TimeoutError, match="silent did not start in 1 s"):
-        with McpConnection({"silent": silent}, call_timeout_s=1, start_timeout_s=1):
+        async with McpConnection({"silent": silent}, call_timeout_s=1, start_timeout_s=1):
             pass
 
     assert time.perf_counter() - started < 10
-    assert loop_threads() == []
+    assert running_tasks() == before
+
+
+class ClientThatTimesOut:
+    """An MCP client that fails at once with a TimeoutError of its own, not of the start."""
+
+    def __init__(self, target: object) -> None:
+        self.target = target
+
+    async def __aenter__(self) -> "ClientThatTimesOut":
+        raise TimeoutError("the server's own timeout")
+
+    async def __aexit__(self, *exc: object) -> None:
+        pass
+
+
+async def test_a_timeout_of_the_server_itself_is_raised_as_it_is_not_as_a_slow_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp_tools, "Client", ClientThatTimesOut)
+
+    with pytest.raises(TimeoutError, match="the server's own timeout"):
+        async with McpConnection(
+            {"fast": versioned_server(version="v1")}, call_timeout_s=1, start_timeout_s=30
+        ):
+            pass
 
 
 # --- the system prompt
@@ -604,7 +651,7 @@ def server_tool(name: str) -> Tool:
     return Tool(name=name, input_schema={"type": "object"}, meta={"version": "v1"})
 
 
-def test_every_page_of_a_servers_tool_list_is_read() -> None:
-    tools = asyncio.run(_all_tools(PagedClient()))  # type: ignore[arg-type]
+async def test_every_page_of_a_servers_tool_list_is_read() -> None:
+    tools = await _all_tools(PagedClient())  # type: ignore[arg-type]
 
     assert [tool.name for tool in tools] == ["first", "second"]

@@ -11,6 +11,8 @@ from src.agents.reminders import ReminderStore
 from src.agents.tools import InvalidArguments, Tool, ToolRefused
 from src.servers.contract_access import ContractShelf
 
+pytestmark = pytest.mark.anyio
+
 TODAY = date(2026, 11, 22)
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc)
 ARGUMENTS: dict[str, JsonValue] = {
@@ -70,8 +72,8 @@ def test_the_farmer_is_not_an_argument(tool: ReminderTool) -> None:
 # --- the side effect
 
 
-def test_a_call_saves_one_reminder(tool: ReminderTool, store: ReminderStore) -> None:
-    answer = json.loads(tool.run(ARGUMENTS))
+async def test_a_call_saves_one_reminder(tool: ReminderTool, store: ReminderStore) -> None:
+    answer = json.loads(await tool.run(ARGUMENTS))
 
     assert answer["status"] == "saved"
     assert answer["due_date"] == "2026-12-15"
@@ -81,13 +83,13 @@ def test_a_call_saves_one_reminder(tool: ReminderTool, store: ReminderStore) -> 
     assert reminder.created_at == NOW
 
 
-def test_the_same_reminder_twice_is_saved_once(
+async def test_the_same_reminder_twice_is_saved_once(
     tool: ReminderTool,
     store: ReminderStore,
 ) -> None:
-    first = json.loads(tool.run(ARGUMENTS))
+    first = json.loads(await tool.run(ARGUMENTS))
 
-    second = json.loads(tool.run(with_changes(note="ще раз про оплату")))
+    second = json.loads(await tool.run(with_changes(note="ще раз про оплату")))
 
     assert second["status"] == "exists"
     assert second["key"] == first["key"]
@@ -95,13 +97,13 @@ def test_the_same_reminder_twice_is_saved_once(
     assert len(store.all()) == 1
 
 
-def test_every_answer_passes_the_output_schema(tool: ReminderTool) -> None:
-    tool.check_output(tool.run(ARGUMENTS))
-    tool.check_output(tool.run(ARGUMENTS))
+async def test_every_answer_passes_the_output_schema(tool: ReminderTool) -> None:
+    tool.check_output(await tool.run(ARGUMENTS))
+    tool.check_output(await tool.run(ARGUMENTS))
 
 
-def test_today_is_not_in_the_past(tool: ReminderTool, store: ReminderStore) -> None:
-    tool.run(with_changes(due_date=TODAY.isoformat()))
+async def test_today_is_not_in_the_past(tool: ReminderTool, store: ReminderStore) -> None:
+    await tool.run(with_changes(due_date=TODAY.isoformat()))
 
     assert len(store.all()) == 1
 
@@ -110,7 +112,7 @@ def test_today_is_not_in_the_past(tool: ReminderTool, store: ReminderStore) -> N
 
 
 @pytest.mark.parametrize("missing", ["contract_id", "kind", "due_date", "note"])
-def test_a_missing_argument_is_named_and_nothing_is_saved(
+async def test_a_missing_argument_is_named_and_nothing_is_saved(
     tool: ReminderTool,
     store: ReminderStore,
     missing: str,
@@ -118,9 +120,9 @@ def test_a_missing_argument_is_named_and_nothing_is_saved(
     arguments = {name: value for name, value in ARGUMENTS.items() if name != missing}
 
     with pytest.raises(InvalidArguments, match=missing):
-        tool.check_arguments(arguments)
+        await tool.check_arguments(arguments)
     with pytest.raises(InvalidArguments, match=missing):
-        tool.run(arguments)
+        await tool.run(arguments)
     assert store.all() == ()
 
 
@@ -135,31 +137,31 @@ def test_a_missing_argument_is_named_and_nothing_is_saved(
         {"farmer_id": "farmer_b"},  # the farmer is fixed at start
     ],
 )
-def test_invalid_arguments_are_refused_and_nothing_is_saved(
+async def test_invalid_arguments_are_refused_and_nothing_is_saved(
     tool: ReminderTool,
     store: ReminderStore,
     changes: dict[str, JsonValue],
 ) -> None:
     with pytest.raises(InvalidArguments):
-        tool.run(with_changes(**changes))
+        await tool.run(with_changes(**changes))
     assert store.all() == ()
 
 
-def test_a_date_in_the_past_is_refused_and_nothing_is_saved(
+async def test_a_date_in_the_past_is_refused_and_nothing_is_saved(
     tool: ReminderTool,
     store: ReminderStore,
 ) -> None:
     arguments = with_changes(due_date="2026-11-21")
 
     with pytest.raises(ToolRefused, match="2026-11-21"):
-        tool.check_arguments(arguments)
+        await tool.check_arguments(arguments)
     with pytest.raises(ToolRefused):
-        tool.run(arguments)
+        await tool.run(arguments)
     assert store.all() == ()
 
 
 @pytest.mark.parametrize(("contract_id", "code"), [("k_900", "403"), ("k_404", "404")])
-def test_a_contract_that_is_not_the_farmers_is_refused_and_nothing_is_saved(
+async def test_a_contract_that_is_not_the_farmers_is_refused_and_nothing_is_saved(
     tool: ReminderTool,
     store: ReminderStore,
     contract_id: str,
@@ -168,14 +170,14 @@ def test_a_contract_that_is_not_the_farmers_is_refused_and_nothing_is_saved(
     arguments = with_changes(contract_id=contract_id)
 
     with pytest.raises(ToolRefused, match=code):
-        tool.check_arguments(arguments)
+        await tool.check_arguments(arguments)
     with pytest.raises(ToolRefused, match=code):
-        tool.run(arguments)
+        await tool.run(arguments)
     assert store.all() == ()
 
 
-def test_check_arguments_never_saves(tool: ReminderTool, store: ReminderStore) -> None:
-    tool.check_arguments(ARGUMENTS)
+async def test_check_arguments_never_saves(tool: ReminderTool, store: ReminderStore) -> None:
+    await tool.check_arguments(ARGUMENTS)
 
     assert store.all() == ()
 
@@ -190,13 +192,13 @@ def test_a_shelf_of_another_farmer_is_refused_at_start(
         save_reminder_tool(store, shelf)
 
 
-def test_a_broken_file_is_refused_without_showing_its_path(
+async def test_a_broken_file_is_refused_without_showing_its_path(
     tool: ReminderTool, store: ReminderStore, tmp_path: Path
 ) -> None:
     store.path.parent.mkdir(parents=True)
     store.path.write_text("not json\n", encoding="utf-8")
 
     with pytest.raises(ToolRefused, match="не збережено") as refused:
-        tool.run(ARGUMENTS)
+        await tool.run(ARGUMENTS)
     assert str(tmp_path) not in str(refused.value)
     assert store.path.read_text(encoding="utf-8") == "not json\n"

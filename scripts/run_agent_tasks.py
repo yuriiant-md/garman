@@ -14,10 +14,11 @@ $0.14 the set.
 """
 
 import argparse
+import asyncio
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -30,7 +31,7 @@ from src.agents.corpus_tool import search_corpus_tool
 from src.agents.limits import AGENT_CONFIG_PATH, AgentConfig, load_agent_config
 from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
 from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
-from src.agents.model import AnthropicChatModel, ChatModel
+from src.agents.model import AnthropicChatModel, ChatModel, anthropic_client
 from src.agents.runner import RESULTS_DIR, SUMMARY_NAME, RunnerSetup, run_tasks
 from src.agents.tasks import TASKS_PATH, Task, coverage_problems, load_tasks
 from src.agents.tools import AgentTool
@@ -150,7 +151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if search is None:
         return 1
     try:
-        run_dir = run_with_servers(run, search, args)
+        run_dir = asyncio.run(run_with_servers(run, search, args))
     except FileExistsError as error:
         print(error, file=sys.stderr)
         return 1
@@ -174,14 +175,15 @@ def corpus_search(url: str, chunks: Sequence[Chunk]) -> Search | None:
         return None
 
 
-def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) -> Path:
-    """Both MCP servers for each farmer of the tasks, open for the whole run, then closed."""
+async def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) -> Path:
+    """Both MCP servers for each farmer of the tasks and one client of the API, open for the
+    whole run, then closed."""
     corpus = search_corpus_tool(search, run.context)
     farmers = sorted({task.farmer for task in run.tasks})
     extra_env = {CONTRACTS_DIR_ENV: str(args.contracts_dir.resolve())}
-    with ExitStack() as stack:
+    async with AsyncExitStack() as stack:
         connections = {
-            farmer: stack.enter_context(
+            farmer: await stack.enter_async_context(
                 McpConnection(
                     garman_servers(farmer, extra_env=extra_env),
                     call_timeout_s=run.config.limits.tool_timeout_s,
@@ -189,12 +191,13 @@ def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) ->
             )
             for farmer in farmers
         }
+        client = await stack.enter_async_context(anthropic_client(run.model))
         instructions = connections[farmers[0]].instructions  # the servers' own: one per server
 
         def tools_for(farmer: str) -> tuple[AgentTool, ...]:
             return (*connections[farmer].tools, corpus)
 
-        model = AnthropicChatModel(run.model)
+        model = AnthropicChatModel(run.model, client=client)
         setup = RunnerSetup(
             model=model,
             model_name=run.config.model,
@@ -207,7 +210,7 @@ def run_with_servers(run: AgentRun, search: Search, args: argparse.Namespace) ->
             today=run.today,
             summarizer=build_summarizer(run, model),
         )
-        return run_tasks(run.tasks, setup, args.results_dir, datetime.now())
+        return await run_tasks(run.tasks, setup, args.results_dir, datetime.now())
 
 
 if __name__ == "__main__":

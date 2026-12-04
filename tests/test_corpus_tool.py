@@ -30,6 +30,8 @@ from src.rag.search import Hit, Searcher, SearchFilter, SearchMode
 from src.rag.sources import DocType
 from tests.agent_fixtures import Clock, FakeModel, ask, tool_results, turn
 
+pytestmark = pytest.mark.anyio
+
 SETTINGS = ContextSettings(contract_k=4, law_k=3, decision_k=3, max_tokens=4000, min_score=-1.7)
 LIMITS = Limits(
     max_steps=5, max_tokens=10_000, max_cost_usd=1.0, tool_timeout_s=1, request_timeout_s=60
@@ -234,10 +236,10 @@ def test_every_law_and_decision_of_the_corpus_is_cited_dated_and_whole() -> None
 # --- the tool
 
 
-def test_the_tool_answers_with_json_its_output_schema_accepts() -> None:
+async def test_the_tool_answers_with_json_its_output_schema_accepts() -> None:
     tool = search_corpus_tool(fake_search(), SETTINGS)
 
-    result = tool.run({"query": "пеня"})
+    result = await tool.run({"query": "пеня"})
 
     parsed = CorpusHits.model_validate_json(result)
     assert len(parsed.hits) == 4
@@ -254,10 +256,12 @@ def test_the_output_schema_refuses_a_contract_hit() -> None:
         CorpusHit.model_validate(contract_hit)
 
 
-def test_no_hits_come_back_as_an_empty_list_not_an_error() -> None:
+async def test_no_hits_come_back_as_an_empty_list_not_an_error() -> None:
     tool = search_corpus_tool(fake_search(score=-5.0), SETTINGS)
 
-    assert CorpusHits.model_validate_json(tool.run({"query": "погода"})).hits == ()
+    answer = await tool.run({"query": "погода"})
+
+    assert CorpusHits.model_validate_json(answer).hits == ()
 
 
 @pytest.mark.parametrize(
@@ -271,28 +275,28 @@ def test_no_hits_come_back_as_an_empty_list_not_an_error() -> None:
         {"query": "пеня", "doc_type": "contract"},
     ],
 )
-def test_bad_arguments_are_refused_before_any_search(arguments: dict[str, object]) -> None:
+async def test_bad_arguments_are_refused_before_any_search(arguments: dict[str, object]) -> None:
     search = fake_search()
     tool = search_corpus_tool(search, SETTINGS)
 
     with pytest.raises(InvalidArguments, match="search_corpus"):
-        tool.run(arguments)  # type: ignore[arg-type]
+        await tool.run(arguments)  # type: ignore[arg-type]
     assert search.calls == []
 
 
 @pytest.mark.parametrize("query", ["ЦК", "п" * 500])
-def test_a_query_of_2_to_500_characters_is_searched(query: str) -> None:
+async def test_a_query_of_2_to_500_characters_is_searched(query: str) -> None:
     search = fake_search()
 
-    search_corpus_tool(search, SETTINGS).run({"query": query})
+    await search_corpus_tool(search, SETTINGS).run({"query": query})
 
     assert {asked for asked, *_ in search.calls} == {query}
 
 
-def test_the_query_is_searched_without_surrounding_spaces() -> None:
+async def test_the_query_is_searched_without_surrounding_spaces() -> None:
     search = fake_search()
 
-    search_corpus_tool(search, SETTINGS).run({"query": "  пеня  "})
+    await search_corpus_tool(search, SETTINGS).run({"query": "  пеня  "})
 
     assert {query for query, *_ in search.calls} == {"пеня"}
 
@@ -314,7 +318,7 @@ def test_the_tool_is_described_by_its_yaml_as_a_safe_v2_with_one_argument() -> N
 # --- with the agent
 
 
-def test_the_agent_gets_the_hits_and_records_the_tool_version() -> None:
+async def test_the_agent_gets_the_hits_and_records_the_tool_version() -> None:
     cited = "[ЦК, ст. 625; текст станом на 01.10.2025]"
     model = FakeModel(turn("", ask(query="проценти річних")), turn(f"3% річних {cited}."))
     agent = Agent(
@@ -328,7 +332,7 @@ def test_the_agent_gets_the_hits_and_records_the_tool_version() -> None:
         clock=Clock(),
     )
 
-    trace = agent.run("Скільки процентів річних за прострочення?")
+    trace = await agent.run("Скільки процентів річних за прострочення?")
 
     [result] = tool_results(model, 1)
     assert cited in str(result["content"])

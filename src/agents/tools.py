@@ -14,8 +14,14 @@ tool's error (graph.py), and the model can fix the call. The function itself nev
 
 The graph needs only what AgentTool names, so a tool may also live on an MCP server
 (mcp_tools.py): there the server holds the description and checks the arguments.
+
+AgentTool is async, since the agent runs on the service's event loop. A local tool's function and
+check stay plain Python and run in a worker thread (asyncio.to_thread): they read files and
+SQLite or run the search models, and on the loop they would stop every other request meanwhile.
+A thread cannot be stopped: a call the agent stops waiting for still finishes in the background.
 """
 
+import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,10 +82,10 @@ class AgentTool(Protocol):
     @property
     def side_effect(self) -> bool: ...  # True: never retried automatically (faults.py)
 
-    def run(self, arguments: Mapping[str, JsonValue]) -> str: ...
+    async def run(self, arguments: Mapping[str, JsonValue]) -> str: ...
 
     # raises InvalidArguments or ToolRefused for a call that would fail; before a confirmation
-    def check_arguments(self, arguments: Mapping[str, JsonValue]) -> None: ...
+    async def check_arguments(self, arguments: Mapping[str, JsonValue]) -> None: ...
 
     def check_output(self, text: str) -> None: ...  # raises SchemaMismatch
 
@@ -119,12 +125,16 @@ class Tool[A: ToolArgs]:
             "input_schema": self.args.model_json_schema(),
         }
 
-    def run(self, arguments: Mapping[str, JsonValue]) -> str:
-        return self.func(self._parse(arguments))
+    async def run(self, arguments: Mapping[str, JsonValue]) -> str:
+        """The check, then the function, both in a worker thread."""
+        return await asyncio.to_thread(self._call, arguments)
 
-    def check_arguments(self, arguments: Mapping[str, JsonValue]) -> None:
+    async def check_arguments(self, arguments: Mapping[str, JsonValue]) -> None:
         """Raise InvalidArguments or ToolRefused for a call that would fail; never run it."""
-        self._parse(arguments)
+        await asyncio.to_thread(self._parse, arguments)
+
+    def _call(self, arguments: Mapping[str, JsonValue]) -> str:
+        return self.func(self._parse(arguments))
 
     def _parse(self, arguments: Mapping[str, JsonValue]) -> A:
         try:

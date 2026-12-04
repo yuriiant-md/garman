@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
@@ -30,6 +32,8 @@ LIMITS = Limits(
     max_steps=5, max_tokens=10_000, max_cost_usd=1.0, tool_timeout_s=5, request_timeout_s=60
 )
 POLICY = RetryPolicy(max_attempts=3, backoff_s=0.5)
+
+pytestmark = pytest.mark.anyio
 
 
 class QueryArgs(ToolArgs):
@@ -68,17 +72,17 @@ def make_tool(func: Callable[[QueryArgs], str], *, side_effect: bool = False) ->
 class Sleeps:
     waits: list[float] = field(default_factory=list)
 
-    def __call__(self, seconds: float) -> None:
+    async def __call__(self, seconds: float) -> None:
         self.waits.append(seconds)
 
 
-def guarded(
+async def guarded(
     tool: Tool[QueryArgs],
     faults: FaultPlan = NO_FAULTS,
     arguments: Mapping[str, JsonValue] | None = None,
     sleep: Sleeps | None = None,
 ) -> tuple[object, BaseException | None, int]:
-    outcome = run_guarded(
+    outcome = await run_guarded(
         tool, arguments or {"query": "пеня"}, faults, POLICY, sleep=sleep or Sleeps()
     )
     return outcome.result, outcome.error, outcome.attempts
@@ -124,21 +128,21 @@ def test_the_plan_gives_the_fault_of_each_attempt_then_none() -> None:
 # --- retries of a safe tool
 
 
-def test_without_faults_a_tool_answers_on_the_first_attempt() -> None:
+async def test_without_faults_a_tool_answers_on_the_first_attempt() -> None:
     func = Counting()
 
-    result, error, attempts = guarded(make_tool(func))
+    result, error, attempts = await guarded(make_tool(func))
 
     assert (error, attempts, func.calls) == (None, 1, 1)
     assert Found.model_validate_json(str(result)).hits == ["пеня"]
 
 
 @pytest.mark.parametrize("kind", ["timeout", "429", "503"])
-def test_a_transient_fault_is_retried_and_the_real_answer_comes_next(kind: str) -> None:
+async def test_a_transient_fault_is_retried_and_the_real_answer_comes_next(kind: str) -> None:
     func = Counting()
     sleeps = Sleeps()
 
-    result, error, attempts = guarded(
+    result, error, attempts = await guarded(
         make_tool(func), FaultPlan.from_env({FAULTS_ENV: kind}), sleep=sleeps
     )
 
@@ -148,22 +152,22 @@ def test_a_transient_fault_is_retried_and_the_real_answer_comes_next(kind: str) 
     assert Found.model_validate_json(str(result)).hits == ["пеня"]
 
 
-def test_the_backoff_doubles_between_attempts() -> None:
+async def test_the_backoff_doubles_between_attempts() -> None:
     sleeps = Sleeps()
     plan = FaultPlan(kinds=(FaultKind.TIMEOUT, FaultKind.RATE_LIMIT))
 
-    _, error, attempts = guarded(make_tool(Counting()), plan, sleep=sleeps)
+    _, error, attempts = await guarded(make_tool(Counting()), plan, sleep=sleeps)
 
     assert (error, attempts) == (None, 3)
     assert sleeps.waits == [0.5, 1.0]
 
 
-def test_after_the_last_attempt_the_tool_is_unavailable_with_words_for_the_model() -> None:
+async def test_after_the_last_attempt_the_tool_is_unavailable_with_words_for_the_model() -> None:
     func = Counting()
     sleeps = Sleeps()
     plan = FaultPlan.from_env({FAULTS_ENV: "timeout,429,503,schema"})
 
-    result, error, attempts = guarded(make_tool(func), plan, sleep=sleeps)
+    result, error, attempts = await guarded(make_tool(func), plan, sleep=sleeps)
 
     assert result is None
     assert isinstance(error, ToolUnavailable)
@@ -175,12 +179,12 @@ def test_after_the_last_attempt_the_tool_is_unavailable_with_words_for_the_model
     assert "недоступн" in text and "не відповідай" in text
 
 
-def test_no_pause_is_started_past_the_turns_deadline() -> None:
+async def test_no_pause_is_started_past_the_turns_deadline() -> None:
     func = Counting()
     sleeps = Sleeps()
     plan = FaultPlan.from_env({FAULTS_ENV: "503"})
 
-    outcome = run_guarded(
+    outcome = await run_guarded(
         make_tool(func), {"query": "пеня"}, plan, POLICY,
         deadline_s=10.0, clock=lambda: 9.6, sleep=sleeps,
     )  # fmt: skip
@@ -191,11 +195,11 @@ def test_no_pause_is_started_past_the_turns_deadline() -> None:
     assert func.calls == 0
 
 
-def test_a_pause_that_ends_before_the_deadline_is_taken() -> None:
+async def test_a_pause_that_ends_before_the_deadline_is_taken() -> None:
     sleeps = Sleeps()
     plan = FaultPlan.from_env({FAULTS_ENV: "503"})
 
-    outcome = run_guarded(
+    outcome = await run_guarded(
         make_tool(Counting()), {"query": "пеня"}, plan, POLICY,
         deadline_s=10.0, clock=lambda: 9.4, sleep=sleeps,
     )  # fmt: skip
@@ -203,28 +207,43 @@ def test_a_pause_that_ends_before_the_deadline_is_taken() -> None:
     assert (outcome.error, outcome.attempts, sleeps.waits) == (None, 2, [0.5])
 
 
-def test_a_schema_fault_after_a_transient_one_is_met_on_the_retry() -> None:
+async def test_the_pauses_of_two_requests_run_side_by_side_not_one_after_the_other() -> None:
+    # the default pause is asyncio.sleep: while one request waits to retry, the loop serves the
+    # others. A blocking pause would make two 0.5 s pauses take 1.0 s.
+    plan = FaultPlan.from_env({FAULTS_ENV: "503"})
+    policy = RetryPolicy(max_attempts=2, backoff_s=0.5)
+    started = time.perf_counter()
+
+    outcomes = await asyncio.gather(
+        *(run_guarded(make_tool(Counting()), {"query": "пеня"}, plan, policy) for _ in range(2))
+    )
+
+    assert [(o.error, o.attempts) for o in outcomes] == [(None, 2), (None, 2)]
+    assert time.perf_counter() - started < 0.8  # side by side: 0.5 s and some slack
+
+
+async def test_a_schema_fault_after_a_transient_one_is_met_on_the_retry() -> None:
     plan = FaultPlan.from_env({FAULTS_ENV: "503,schema"})
 
-    _, error, attempts = guarded(make_tool(Counting()), plan)
+    _, error, attempts = await guarded(make_tool(Counting()), plan)
 
     assert isinstance(error, SchemaMismatch)
     assert attempts == 2
 
 
-def test_a_side_effect_tool_meets_only_the_first_fault() -> None:
+async def test_a_side_effect_tool_meets_only_the_first_fault() -> None:
     plan = FaultPlan.from_env({FAULTS_ENV: "schema,503"})
 
-    _, error, attempts = guarded(make_tool(Counting(), side_effect=True), plan)
+    _, error, attempts = await guarded(make_tool(Counting(), side_effect=True), plan)
 
     assert isinstance(error, SchemaMismatch)
     assert attempts == 1
 
 
-def test_a_real_transient_error_of_the_tool_is_retried_too() -> None:
+async def test_a_real_transient_error_of_the_tool_is_retried_too() -> None:
     func = Counting(script=[TimeoutError("qdrant read timeout")])
 
-    _, error, attempts = guarded(make_tool(func))
+    _, error, attempts = await guarded(make_tool(func))
 
     assert (error, attempts, func.calls) == (None, 2, 2)
 
@@ -232,11 +251,11 @@ def test_a_real_transient_error_of_the_tool_is_retried_too() -> None:
 # --- what is never retried
 
 
-def test_a_tool_with_a_side_effect_is_never_retried() -> None:
+async def test_a_tool_with_a_side_effect_is_never_retried() -> None:
     func = Counting()
     sleeps = Sleeps()
 
-    _, error, attempts = guarded(
+    _, error, attempts = await guarded(
         make_tool(func, side_effect=True), FaultPlan.from_env({FAULTS_ENV: "429"}), sleep=sleeps
     )
 
@@ -246,10 +265,10 @@ def test_a_tool_with_a_side_effect_is_never_retried() -> None:
     assert "не повторю" in str(error)
 
 
-def test_a_side_effect_tool_failing_on_its_own_is_not_retried_either() -> None:
+async def test_a_side_effect_tool_failing_on_its_own_is_not_retried_either() -> None:
     func = Counting(script=[ConnectionError("reset")])
 
-    _, error, attempts = guarded(make_tool(func, side_effect=True))
+    _, error, attempts = await guarded(make_tool(func, side_effect=True))
 
     assert isinstance(error, ToolUnavailable)
     assert (attempts, func.calls) == (1, 1)
@@ -258,19 +277,19 @@ def test_a_side_effect_tool_failing_on_its_own_is_not_retried_either() -> None:
 @pytest.mark.parametrize(
     "failure", [ValueError("no such contract"), PermissionError("403"), KeyError("x")]
 )
-def test_an_error_that_is_not_transient_is_returned_at_once(failure: Exception) -> None:
+async def test_an_error_that_is_not_transient_is_returned_at_once(failure: Exception) -> None:
     func = Counting(script=[failure])
 
-    _, error, attempts = guarded(make_tool(func))
+    _, error, attempts = await guarded(make_tool(func))
 
     assert error is failure
     assert (attempts, func.calls) == (1, 1)
 
 
-def test_invalid_arguments_are_not_retried() -> None:
+async def test_invalid_arguments_are_not_retried() -> None:
     func = Counting()
 
-    _, error, attempts = guarded(make_tool(func), arguments={"query": 5})
+    _, error, attempts = await guarded(make_tool(func), arguments={"query": 5})
 
     assert isinstance(error, InvalidArguments)
     assert (attempts, func.calls) == (1, 0)
@@ -279,11 +298,11 @@ def test_invalid_arguments_are_not_retried() -> None:
 # --- the output schema
 
 
-def test_the_schema_fault_renames_a_field_and_the_answer_is_refused() -> None:
+async def test_the_schema_fault_renames_a_field_and_the_answer_is_refused() -> None:
     func = Counting()
     sleeps = Sleeps()
 
-    result, error, attempts = guarded(
+    result, error, attempts = await guarded(
         make_tool(func), FaultPlan.from_env({FAULTS_ENV: "schema"}), sleep=sleeps
     )
 
@@ -294,17 +313,17 @@ def test_the_schema_fault_renames_a_field_and_the_answer_is_refused() -> None:
     assert sleeps.waits == []  # a changed schema is not cured by waiting
 
 
-def test_a_real_answer_off_its_schema_is_refused_not_passed_on() -> None:
+async def test_a_real_answer_off_its_schema_is_refused_not_passed_on() -> None:
     func = Counting(script=['{"results": ["ЦК ст. 625"]}'])
 
-    result, error, _ = guarded(make_tool(func))
+    result, error, _ = await guarded(make_tool(func))
 
     assert result is None
     assert isinstance(error, SchemaMismatch)
 
 
-def test_an_answer_that_is_not_json_is_refused() -> None:
-    _, error, _ = guarded(make_tool(Counting(script=["знайдено щось"])))
+async def test_an_answer_that_is_not_json_is_refused() -> None:
+    _, error, _ = await guarded(make_tool(Counting(script=["знайдено щось"])))
 
     assert isinstance(error, SchemaMismatch)
 
@@ -402,11 +421,11 @@ def make_agent(model: FakeModel, tool: Tool[QueryArgs], faults: FaultPlan) -> Ag
     )
 
 
-def test_the_trace_shows_the_attempts_and_the_faults_of_the_run() -> None:
+async def test_the_trace_shows_the_attempts_and_the_faults_of_the_run() -> None:
     model = FakeModel(turn("", ask(query="пеня")), turn("ЦК ст. 625."))
     plan = FaultPlan.from_env({FAULTS_ENV: "503"})
 
-    trace = make_agent(model, make_tool(Counting()), plan).run("?")
+    trace = await make_agent(model, make_tool(Counting()), plan).run("?")
 
     [call] = trace.steps[0].tool_calls
     assert (call.attempts, call.error) == (2, None)
@@ -414,11 +433,11 @@ def test_the_trace_shows_the_attempts_and_the_faults_of_the_run() -> None:
     assert trace.stop_reason == StopReason.ANSWERED
 
 
-def test_an_unavailable_tool_reaches_the_model_as_an_error_it_can_explain() -> None:
+async def test_an_unavailable_tool_reaches_the_model_as_an_error_it_can_explain() -> None:
     model = FakeModel(turn("", ask(query="пеня")), turn("Сервіс зараз недоступний."))
     plan = FaultPlan.from_env({FAULTS_ENV: "503,503,503"})
 
-    trace = make_agent(model, make_tool(Counting()), plan).run("?")
+    trace = await make_agent(model, make_tool(Counting()), plan).run("?")
 
     [call] = trace.steps[0].tool_calls
     [result] = tool_results(model, 1)
@@ -428,28 +447,28 @@ def test_an_unavailable_tool_reaches_the_model_as_an_error_it_can_explain() -> N
     assert call.error is not None and call.error.startswith("search_corpus недоступний")
 
 
-def test_a_schema_mismatch_is_in_the_trace_never_a_silent_result() -> None:
+async def test_a_schema_mismatch_is_in_the_trace_never_a_silent_result() -> None:
     model = FakeModel(turn("", ask(query="пеня")), turn("Не вийшло."))
     plan = FaultPlan.from_env({FAULTS_ENV: "schema"})
 
-    trace = make_agent(model, make_tool(Counting()), plan).run("?")
+    trace = await make_agent(model, make_tool(Counting()), plan).run("?")
 
     [call] = trace.steps[0].tool_calls
     assert call.result is None
     assert call.error is not None and "schema" in call.error
 
 
-def test_a_long_tool_error_is_cut_for_the_model() -> None:
+async def test_a_long_tool_error_is_cut_for_the_model() -> None:
     func = Counting(script=[ValueError("x" * 5000)])
     model = FakeModel(turn("", ask(query="пеня")), turn("Не вийшло."))
 
-    trace = make_agent(model, make_tool(func), NO_FAULTS).run("?")
+    trace = await make_agent(model, make_tool(func), NO_FAULTS).run("?")
 
     error = trace.steps[0].tool_calls[0].error
     assert error is not None and len(error) <= 500 and error.endswith("…")
 
 
-def test_the_agent_starts_no_retry_pause_past_the_tool_timeout_of_the_turn() -> None:
+async def test_the_agent_starts_no_retry_pause_past_the_tool_timeout_of_the_turn() -> None:
     sleeps = Sleeps()
     model = FakeModel(turn("", ask(query="пеня")), turn("Сервіс недоступний."))
     agent = Agent(
@@ -466,7 +485,7 @@ def test_the_agent_starts_no_retry_pause_past_the_tool_timeout_of_the_turn() -> 
         sleep=sleeps,
     )
 
-    trace = agent.run("?")
+    trace = await agent.run("?")
 
     [call] = trace.steps[0].tool_calls
     assert call.attempts == 1

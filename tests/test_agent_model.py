@@ -12,6 +12,7 @@ from src.agents.model import (
     MalformedReply,
     ModelTurn,
     ToolRequest,
+    anthropic_client,
     failure_text,
     is_transient,
     tool_results_message,
@@ -38,6 +39,8 @@ SEARCH = ToolUseBlock(
 )
 type Block = ThinkingBlock | TextBlock | ToolUseBlock
 
+pytestmark = pytest.mark.anyio
+
 
 def reply(*content: Block, stop_reason: str = "end_turn") -> SimpleNamespace:
     return SimpleNamespace(
@@ -55,19 +58,19 @@ class FakeClient:
         self.messages = SimpleNamespace(create=self._create)
         self._outcome = outcome
 
-    def _create(self, **kwargs: object) -> object:
+    async def _create(self, **kwargs: object) -> object:
         self.calls.append(kwargs)
         if isinstance(self._outcome, Exception):
             raise self._outcome
         return self._outcome
 
 
-def call(
+async def call(
     outcome: object, config: AnthropicConfig = CONFIG, tools: tuple[object, ...] = (SEARCH_TOOL,)
 ) -> tuple[ModelTurn, FakeClient]:
     client = FakeClient(outcome)
     model = AnthropicChatModel(config, client=client)  # type: ignore[arg-type]
-    turn = model.call(
+    turn = await model.call(
         system="Ти помічник фермера.",
         messages=QUESTION,  # type: ignore[arg-type]
         tools=list(tools),  # type: ignore[arg-type]
@@ -75,11 +78,27 @@ def call(
     return turn, client
 
 
+# --- the client
+
+
+def test_the_client_is_async_with_the_timeout_and_retries_of_the_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an async def of the service must never wait on a sync SDK call: it would stop the loop
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    client = anthropic_client(CONFIG)
+
+    assert isinstance(client, anthropic.AsyncAnthropic)
+    assert client.timeout == 60
+    assert client.max_retries == 3
+
+
 # --- the request
 
 
-def test_the_request_lets_the_model_choose_a_tool_and_sets_the_effort() -> None:
-    _, client = call(reply(SAY))
+async def test_the_request_lets_the_model_choose_a_tool_and_sets_the_effort() -> None:
+    _, client = await call(reply(SAY))
     request = client.calls[0]
 
     assert request["model"] == "claude-haiku-5-5"
@@ -91,15 +110,15 @@ def test_the_request_lets_the_model_choose_a_tool_and_sets_the_effort() -> None:
     assert request["output_config"] == {"effort": "medium"}
 
 
-def test_without_an_effort_the_request_sends_no_output_config() -> None:
-    _, client = call(reply(SAY), config=replace(CONFIG, effort=None))
+async def test_without_an_effort_the_request_sends_no_output_config() -> None:
+    _, client = await call(reply(SAY), config=replace(CONFIG, effort=None))
 
     assert "output_config" not in client.calls[0]
 
 
-def test_without_tools_the_request_sends_neither_tools_nor_a_tool_choice() -> None:
+async def test_without_tools_the_request_sends_neither_tools_nor_a_tool_choice() -> None:
     # a call that only writes text (the dialogue's summary); the API refuses tool_choice alone
-    turn, client = call(reply(SAY), tools=())
+    turn, client = await call(reply(SAY), tools=())
 
     assert "tools" not in client.calls[0]
     assert "tool_choice" not in client.calls[0]
@@ -109,8 +128,8 @@ def test_without_tools_the_request_sends_neither_tools_nor_a_tool_choice() -> No
 # --- the turn
 
 
-def test_a_tool_use_reply_becomes_tool_requests_with_their_arguments() -> None:
-    turn, _ = call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
+async def test_a_tool_use_reply_becomes_tool_requests_with_their_arguments() -> None:
+    turn, _ = await call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
 
     assert turn.tool_requests == (
         ToolRequest(id="toolu_1", name="search_corpus", arguments={"query": "строк оплати"}),
@@ -121,16 +140,16 @@ def test_a_tool_use_reply_becomes_tool_requests_with_their_arguments() -> None:
     assert turn.latency_s >= 0
 
 
-def test_a_text_reply_is_a_final_answer_with_no_tool_requests() -> None:
-    turn, _ = call(reply(TextBlock(type="text", text="Через 5 днів [S1]."), THINKING))
+async def test_a_text_reply_is_a_final_answer_with_no_tool_requests() -> None:
+    turn, _ = await call(reply(TextBlock(type="text", text="Через 5 днів [S1]."), THINKING))
 
     assert turn.tool_requests == ()
     assert turn.text == "Через 5 днів [S1]."
     assert turn.finish == "end_turn"
 
 
-def test_the_assistant_message_keeps_every_block_for_the_next_request() -> None:
-    turn, _ = call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
+async def test_the_assistant_message_keeps_every_block_for_the_next_request() -> None:
+    turn, _ = await call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
 
     # thinking blocks must go back unchanged, so the whole content is kept, not only the text
     assert turn.assistant_message == {
@@ -148,25 +167,25 @@ def test_the_assistant_message_keeps_every_block_for_the_next_request() -> None:
     }
 
 
-def test_the_assistant_message_is_plain_json_a_checkpoint_keeps_as_it_is() -> None:
-    turn, _ = call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
+async def test_the_assistant_message_is_plain_json_a_checkpoint_keeps_as_it_is() -> None:
+    turn, _ = await call(reply(THINKING, SAY, SEARCH, stop_reason="tool_use"))
 
     # graph.py checkpoints the messages; an SDK object there would be refused on load
     assert json.loads(json.dumps(turn.assistant_message)) == turn.assistant_message
 
 
-def test_tool_input_that_is_not_a_json_object_is_a_malformed_reply() -> None:
+async def test_tool_input_that_is_not_a_json_object_is_a_malformed_reply() -> None:
     # the SDK's own type would refuse it: built unchecked, as a reply off its schema would come
     broken = ToolUseBlock.model_construct(
         type="tool_use", id="toolu_1", name="search_corpus", input="oops"
     )
 
     with pytest.raises(MalformedReply, match="toolu_1"):
-        call(reply(broken, stop_reason="tool_use"))
+        await call(reply(broken, stop_reason="tool_use"))
 
 
-def test_a_missing_stop_reason_is_named_unknown_not_none() -> None:
-    turn, _ = call(SimpleNamespace(**{**vars(reply(SAY)), "stop_reason": None}))
+async def test_a_missing_stop_reason_is_named_unknown_not_none() -> None:
+    turn, _ = await call(SimpleNamespace(**{**vars(reply(SAY)), "stop_reason": None}))
 
     assert turn.finish == "unknown"
 
@@ -192,11 +211,11 @@ def status_error(cls: type[anthropic.APIStatusError], code: int) -> anthropic.AP
         ),
     ],
 )
-def test_an_error_left_after_the_sdk_retries_reaches_the_caller_as_a_model_call_error(
+async def test_an_error_left_after_the_sdk_retries_reaches_the_caller_as_a_model_call_error(
     error: anthropic.APIError, kind: CallKind
 ) -> None:
     with pytest.raises(ModelCallError) as raised:
-        call(error)
+        await call(error)
 
     assert raised.value.kind is kind
     assert raised.value.__cause__ is error  # the SDK's error stays behind, as the cause

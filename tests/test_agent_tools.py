@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,8 @@ description: |
   Аргументи: query, текст запиту; limit, скільки фрагментів повернути.
   Повертає: фрагменти з джерелом і пунктом.
 """
+
+pytestmark = pytest.mark.anyio
 
 
 class SearchArgs(ToolArgs):
@@ -136,18 +139,40 @@ def test_spec_input_schema_comes_from_args_model(tmp_path: Path) -> None:
 # --- running
 
 
-def test_valid_arguments_reach_the_function_as_a_model(tmp_path: Path) -> None:
+async def test_valid_arguments_reach_the_function_as_a_model(tmp_path: Path) -> None:
     calls: list[SearchArgs] = []
     tool = make_tool(tmp_path, calls)
 
-    result = tool.run({"query": "строк оплати", "limit": 2})
+    result = await tool.run({"query": "строк оплати", "limit": 2})
 
     assert result == "знайдено 2: строк оплати"
     assert calls == [SearchArgs(query="строк оплати", limit=2)]
 
 
-def test_defaults_fill_missing_optional_arguments(tmp_path: Path) -> None:
-    result = make_tool(tmp_path).run({"query": "базис"})
+async def test_the_function_and_its_check_run_off_the_event_loop(tmp_path: Path) -> None:
+    # a local tool reads files or SQLite, or runs the search models: on the loop it would stop
+    # every other request of the service while it works
+    threads: list[threading.Thread] = []
+
+    def search(args: SearchArgs) -> str:
+        threads.append(threading.current_thread())
+        return "знайдено"
+
+    def check(args: SearchArgs) -> None:
+        threads.append(threading.current_thread())
+
+    tool = load_tool(write(tmp_path), SearchArgs, search, output=Fragments, check=check)
+    loop_thread = threading.current_thread()
+
+    await tool.check_arguments({"query": "пеня"})
+    await tool.run({"query": "пеня"})
+
+    assert len(threads) == 3  # the check alone, then the check and the function of run
+    assert loop_thread not in threads
+
+
+async def test_defaults_fill_missing_optional_arguments(tmp_path: Path) -> None:
+    result = await make_tool(tmp_path).run({"query": "базис"})
 
     assert result == "знайдено 3: базис"
 
@@ -163,24 +188,24 @@ def test_defaults_fill_missing_optional_arguments(tmp_path: Path) -> None:
     ],
     ids=["missing", "empty", "wrong-type", "out-of-range", "unknown"],
 )
-def test_invalid_arguments_never_reach_the_function(
+async def test_invalid_arguments_never_reach_the_function(
     tmp_path: Path, arguments: dict[str, object], field: str
 ) -> None:
     calls: list[SearchArgs] = []
     tool = make_tool(tmp_path, calls)
 
     with pytest.raises(InvalidArguments) as error:
-        tool.run(arguments)  # type: ignore[arg-type]
+        await tool.run(arguments)  # type: ignore[arg-type]
 
     assert calls == []
     assert f"{field}:" in str(error.value)
 
 
-def test_invalid_arguments_message_names_the_tool_and_every_bad_field(tmp_path: Path) -> None:
+async def test_invalid_arguments_message_names_the_tool_and_every_bad_field(tmp_path: Path) -> None:
     tool = make_tool(tmp_path)
 
     with pytest.raises(InvalidArguments) as error:
-        tool.run({"limit": 0, "extra": True})
+        await tool.run({"limit": 0, "extra": True})
 
     message = str(error.value)
     assert message.startswith("invalid arguments for search_corpus")
@@ -202,18 +227,18 @@ def items_tool() -> Tool[ItemsArgs]:
     return Tool(description=description, args=ItemsArgs, func=lambda args: "ok", output=Fragments)
 
 
-def test_a_bad_field_inside_a_list_is_named_by_its_path() -> None:
+async def test_a_bad_field_inside_a_list_is_named_by_its_path() -> None:
     with pytest.raises(InvalidArguments) as error:
-        items_tool().run({"items": [{"tonnes": 5}, {"tonnes": "багато"}]})
+        await items_tool().run({"items": [{"tonnes": 5}, {"tonnes": "багато"}]})
 
     assert "items.1.tonnes:" in str(error.value)
 
 
-def test_the_message_names_at_most_ten_problems_and_counts_the_rest() -> None:
+async def test_the_message_names_at_most_ten_problems_and_counts_the_rest() -> None:
     bad_items: list[JsonValue] = [{"tonnes": -1}] * 50
 
     with pytest.raises(InvalidArguments) as error:
-        items_tool().run({"items": bad_items})
+        await items_tool().run({"items": bad_items})
 
     message = str(error.value)
     assert message.count("items.") == 10
@@ -275,33 +300,33 @@ def checked_tool(tmp_path: Path, calls: list[SearchArgs]) -> Tool[SearchArgs]:
     )
 
 
-def test_check_arguments_passes_arguments_the_schema_and_the_check_allow(
+async def test_check_arguments_passes_arguments_the_schema_and_the_check_allow(
     tmp_path: Path,
 ) -> None:
     calls: list[SearchArgs] = []
 
-    checked_tool(tmp_path, calls).check_arguments({"query": "пеня"})
+    await checked_tool(tmp_path, calls).check_arguments({"query": "пеня"})
 
     assert calls == []  # a check, not a call
 
 
-def test_check_arguments_refuses_arguments_off_the_schema(tmp_path: Path) -> None:
+async def test_check_arguments_refuses_arguments_off_the_schema(tmp_path: Path) -> None:
     with pytest.raises(InvalidArguments, match="query"):
-        checked_tool(tmp_path, []).check_arguments({})
+        await checked_tool(tmp_path, []).check_arguments({})
 
 
-def test_check_arguments_refuses_what_the_tools_check_refuses(tmp_path: Path) -> None:
+async def test_check_arguments_refuses_what_the_tools_check_refuses(tmp_path: Path) -> None:
     with pytest.raises(ToolRefused, match="задовгий"):
-        checked_tool(tmp_path, []).check_arguments({"query": "проценти річних"})
+        await checked_tool(tmp_path, []).check_arguments({"query": "проценти річних"})
 
 
-def test_run_never_calls_the_function_when_the_check_refuses(tmp_path: Path) -> None:
+async def test_run_never_calls_the_function_when_the_check_refuses(tmp_path: Path) -> None:
     calls: list[SearchArgs] = []
 
     with pytest.raises(ToolRefused):
-        checked_tool(tmp_path, calls).run({"query": "проценти річних"})
+        await checked_tool(tmp_path, calls).run({"query": "проценти річних"})
     assert calls == []
 
 
-def test_a_tool_without_a_check_checks_only_the_schema(tmp_path: Path) -> None:
-    make_tool(tmp_path).check_arguments({"query": "проценти річних"})
+async def test_a_tool_without_a_check_checks_only_the_schema(tmp_path: Path) -> None:
+    await make_tool(tmp_path).check_arguments({"query": "проценти річних"})

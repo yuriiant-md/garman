@@ -16,16 +16,18 @@ never repeated automatically. Any other error (a refusal, bad arguments, a bug) 
 waiting and is returned at once. When the attempts run out, the model reads that the tool is
 unavailable and must say so to the farmer instead of answering from memory. The same happens
 when the next pause would end past the turn's deadline (graph.py waits tool_timeout_s for the
-calls of a turn): a call the agent has stopped waiting for must not go on retrying.
+calls of a turn): a call the agent has stopped waiting for must not go on retrying. The pause is
+asyncio.sleep: while one request waits to retry, the event loop serves the others.
 
 Schema. Every answer is checked by the tool's output schema (tools.AgentTool.check_output); an
 answer off its schema is an error in the trace, never a result with a field silently missing.
 """
 
+import asyncio
 import json
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -42,7 +44,7 @@ DRIFT_SUFFIX = "_v2"  # a renamed field, as a new version of an API would name i
 
 RETRYABLE_STATUS = frozenset({408, 429})  # and every 5xx; not 409: a conflict is no busy server
 
-type Sleep = Callable[[float], None]
+type Sleep = Callable[[float], Awaitable[None]]
 type Clock = Callable[[], float]
 
 
@@ -128,7 +130,7 @@ class Outcome:
     attempts: int = 1
 
 
-def run_guarded(
+async def run_guarded(
     tool: AgentTool,
     arguments: Mapping[str, JsonValue],
     faults: FaultPlan,
@@ -136,7 +138,7 @@ def run_guarded(
     *,
     deadline_s: float | None = None,
     clock: Clock = time.monotonic,
-    sleep: Sleep = time.sleep,
+    sleep: Sleep = asyncio.sleep,
 ) -> Outcome:
     """Call the tool with the faults of the plan, retrying a safe tool on a transient error.
 
@@ -144,12 +146,12 @@ def run_guarded(
     """
     for attempt in range(1, policy.max_attempts + 1):
         try:
-            result = _attempt(tool, arguments, faults.at(attempt))
+            result = await _attempt(tool, arguments, faults.at(attempt))
             if isinstance(result, str):  # anything else the graph reports as not text
                 tool.check_output(result)
             return Outcome(result=result, attempts=attempt)
-        # Exception, not BaseException: a cancelled MCP call or KeyboardInterrupt goes up and the
-        # graph reports it as a failure of the guard itself
+        # Exception, not BaseException: a cancelled call (asyncio.CancelledError, the turn's
+        # timeout) or KeyboardInterrupt goes up, never retried
         except Exception as error:
             if not is_transient(error):
                 return Outcome(error=error, attempts=attempt)
@@ -159,7 +161,7 @@ def run_guarded(
             out_of_time = deadline_s is not None and clock() + wait_s >= deadline_s
             if attempt == policy.max_attempts or out_of_time:
                 return Outcome(error=_unavailable(tool, error, attempt), attempts=attempt)
-            sleep(wait_s)
+            await sleep(wait_s)
     raise AssertionError("unreachable: the last attempt always returns")
 
 
@@ -190,18 +192,18 @@ def drift(text: str) -> str:
     return json.dumps({"drifted": data}, ensure_ascii=False)
 
 
-def _attempt(
+async def _attempt(
     tool: AgentTool, arguments: Mapping[str, JsonValue], fault: FaultKind | None
 ) -> object:
     match fault:
         case None:
-            return tool.run(arguments)
+            return await tool.run(arguments)
         case FaultKind.TIMEOUT:
             raise InjectedTimeout("timeout (injected)")
         case FaultKind.RATE_LIMIT | FaultKind.UNAVAILABLE:
             raise InjectedStatus(INJECTED_STATUS[fault])
         case FaultKind.SCHEMA:
-            return drift(tool.run(arguments))
+            return drift(await tool.run(arguments))
 
 
 def _cause(error: BaseException) -> str:

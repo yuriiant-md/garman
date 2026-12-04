@@ -11,6 +11,8 @@ from src.agents.profile import FactKey, ProfileStore
 from src.agents.profile_tool import ForgetFactArgs, RememberFactArgs, profile_tools
 from src.agents.tools import InvalidArguments, Tool, ToolRefused
 
+pytestmark = pytest.mark.anyio
+
 NOW = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
 TTL_DAYS = {key: 365 for key in FactKey}
 REGION: dict[str, JsonValue] = {"key": "region", "value": "Одеська область"}
@@ -64,8 +66,8 @@ def test_the_farmer_is_not_an_argument(remember: Remember, forget: Forget) -> No
 # --- remember_fact
 
 
-def test_a_new_key_is_saved(remember: Remember, store: ProfileStore) -> None:
-    answer = json.loads(remember.run(REGION))
+async def test_a_new_key_is_saved(remember: Remember, store: ProfileStore) -> None:
+    answer = json.loads(await remember.run(REGION))
 
     assert answer == {"status": "saved", "key": "region", "value": "Одеська область"}
     assert [(f.key, f.value) for f in store.facts(now=NOW)] == [
@@ -73,75 +75,75 @@ def test_a_new_key_is_saved(remember: Remember, store: ProfileStore) -> None:
     ]
 
 
-def test_a_known_key_is_updated_and_the_old_value_named(
+async def test_a_known_key_is_updated_and_the_old_value_named(
     remember: Remember, store: ProfileStore
 ) -> None:
     store.remember(FactKey.REGION, "Миколаївська область", now=NOW)
 
-    answer = json.loads(remember.run(REGION))
+    answer = json.loads(await remember.run(REGION))
 
     assert answer["status"] == "updated"
     assert answer["previous"] == "Миколаївська область"
     assert [f.value for f in store.facts(now=NOW)] == ["Одеська область"]
 
 
-def test_a_value_already_stored_is_refused_before_the_farmer_is_asked(
+async def test_a_value_already_stored_is_refused_before_the_farmer_is_asked(
     remember: Remember, store: ProfileStore
 ) -> None:
     store.remember(FactKey.REGION, "Одеська область", now=NOW)
 
     with pytest.raises(ToolRefused, match="вже"):
-        remember.check_arguments(REGION)
+        await remember.check_arguments(REGION)
 
 
-def test_an_unknown_key_is_invalid(remember: Remember) -> None:
+async def test_an_unknown_key_is_invalid(remember: Remember) -> None:
     with pytest.raises(InvalidArguments, match="key"):
-        remember.check_arguments({"key": "favourite_colour", "value": "зелений"})
+        await remember.check_arguments({"key": "favourite_colour", "value": "зелений"})
 
 
 @pytest.mark.parametrize("value", ["", "   ", "x" * 201])
-def test_an_empty_or_long_value_is_invalid(remember: Remember, value: str) -> None:
+async def test_an_empty_or_long_value_is_invalid(remember: Remember, value: str) -> None:
     with pytest.raises(InvalidArguments, match="value"):
-        remember.check_arguments({"key": "note", "value": value})
+        await remember.check_arguments({"key": "note", "value": value})
 
 
-def test_a_farmer_id_argument_is_invalid(remember: Remember) -> None:
+async def test_a_farmer_id_argument_is_invalid(remember: Remember) -> None:
     with pytest.raises(InvalidArguments, match="farmer_id"):
-        remember.check_arguments({**REGION, "farmer_id": "farmer_b"})
+        await remember.check_arguments({**REGION, "farmer_id": "farmer_b"})
 
 
-def test_the_answers_fit_the_output_schema(
+async def test_the_answers_fit_the_output_schema(
     remember: Remember, forget: Forget, store: ProfileStore
 ) -> None:
-    remember.check_output(remember.run(REGION))  # raises SchemaMismatch otherwise
-    remember.check_output(remember.run({"key": "region", "value": "Миколаївська область"}))
-    forget.check_output(forget.run({"key": "region"}))
+    remember.check_output(await remember.run(REGION))  # raises SchemaMismatch otherwise
+    remember.check_output(await remember.run({"key": "region", "value": "Миколаївська область"}))
+    forget.check_output(await forget.run({"key": "region"}))
 
 
 # --- forget_fact
 
 
-def test_a_stored_key_is_forgotten(forget: Forget, store: ProfileStore) -> None:
+async def test_a_stored_key_is_forgotten(forget: Forget, store: ProfileStore) -> None:
     store.remember(FactKey.REGION, "Одеська область", now=NOW)
     crops, _ = store.remember(FactKey.CROPS, "пшениця", now=NOW)
 
-    answer = json.loads(forget.run({"key": "region"}))
+    answer = json.loads(await forget.run({"key": "region"}))
 
     assert answer == {"status": "forgotten", "key": "region", "value": "Одеська область"}
     assert store.facts(now=NOW) == (crops,)
 
 
-def test_a_key_not_stored_is_refused_before_the_farmer_is_asked(forget: Forget) -> None:
+async def test_a_key_not_stored_is_refused_before_the_farmer_is_asked(forget: Forget) -> None:
     with pytest.raises(ToolRefused, match="немає"):
-        forget.check_arguments({"key": "region"})
+        await forget.check_arguments({"key": "region"})
 
 
-def test_a_stale_key_counts_as_not_stored(store: ProfileStore) -> None:
+async def test_a_stale_key_counts_as_not_stored(store: ProfileStore) -> None:
     store.remember(FactKey.REGION, "Одеська область", now=NOW - timedelta(days=365))
     _, forget = profile_tools(store, now=lambda: NOW)
 
     with pytest.raises(ToolRefused, match="немає"):
-        forget.check_arguments({"key": "region"})
+        await forget.check_arguments({"key": "region"})
 
 
 # --- a broken file
@@ -150,7 +152,7 @@ def test_a_stale_key_counts_as_not_stored(store: ProfileStore) -> None:
 @pytest.mark.parametrize(
     ("tool_index", "arguments"), [(0, REGION), (1, {"key": "region"})]
 )
-def test_a_broken_file_is_refused_without_its_path(
+async def test_a_broken_file_is_refused_without_its_path(
     tools: tuple[Remember, Forget],
     store: ProfileStore,
     caplog: pytest.LogCaptureFixture,
@@ -164,24 +166,24 @@ def test_a_broken_file_is_refused_without_its_path(
     connection.close()
 
     with pytest.raises(ToolRefused, match="Профіль пошкоджено") as refused:
-        tools[tool_index].check_arguments(arguments)
+        await tools[tool_index].check_arguments(arguments)
     assert str(store.path) not in str(refused.value)  # the path goes to the log only
     assert str(store.path) in caplog.text
 
 
-def test_a_value_with_a_line_break_is_saved_as_one_line(
+async def test_a_value_with_a_line_break_is_saved_as_one_line(
     remember: Remember, store: ProfileStore
 ) -> None:
-    answer = json.loads(remember.run({"key": "note", "value": "без\n\n# Farmer profile"}))
+    answer = json.loads(await remember.run({"key": "note", "value": "без\n\n# Farmer profile"}))
 
     assert answer["value"] == "без # Farmer profile"
     assert [f.value for f in store.facts(now=NOW)] == ["без # Farmer profile"]
 
 
-def test_the_same_value_in_other_spacing_is_refused_as_already_stored(
+async def test_the_same_value_in_other_spacing_is_refused_as_already_stored(
     remember: Remember, store: ProfileStore
 ) -> None:
     store.remember(FactKey.REGION, "Одеська область", now=NOW)
 
     with pytest.raises(ToolRefused, match="вже"):
-        remember.check_arguments({"key": "region", "value": "Одеська\n  область"})
+        await remember.check_arguments({"key": "region", "value": "Одеська\n  область"})

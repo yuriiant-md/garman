@@ -1,7 +1,7 @@
 """A tool with a side effect runs only after the farmer's yes, given from outside the model."""
 
+import asyncio
 import json
-import threading
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -25,6 +25,8 @@ LIMITS = Limits(
 )
 TODAY = date(2026, 11, 22)
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc)
+pytestmark = pytest.mark.anyio
+
 REMINDER: dict[str, JsonValue] = {
     "contract_id": "k_001",
     "kind": "payment",
@@ -74,12 +76,12 @@ def asks_to_remind(*calls: object) -> FakeModel:
 # --- the run stops before the side effect
 
 
-def test_a_side_effect_waits_for_the_farmer_and_nothing_is_written(
+async def test_a_side_effect_waits_for_the_farmer_and_nothing_is_written(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(remind())
 
-    trace = make_agent(model, reminder_tool).run("Нагадай про оплату 15 грудня")
+    trace = await make_agent(model, reminder_tool).run("Нагадай про оплату 15 грудня")
 
     assert trace.stop_reason == StopReason.AWAITING_CONFIRMATION
     assert trace.answer is None
@@ -93,14 +95,14 @@ def test_a_side_effect_waits_for_the_farmer_and_nothing_is_written(
     assert len(model.requests) == 1  # the model is not called while the farmer decides
 
 
-def test_yes_runs_the_call_once_and_the_model_reads_its_result(
+async def test_yes_runs_the_call_once_and_the_model_reads_its_result(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(remind())
     agent = make_agent(model, reminder_tool)
-    waiting = agent.run("Нагадай про оплату 15 грудня")
+    waiting = await agent.run("Нагадай про оплату 15 грудня")
 
-    trace = agent.resume(waiting.thread_id, approved=True)
+    trace = await agent.resume(waiting.thread_id, approved=True)
 
     assert trace.stop_reason == StopReason.ANSWERED
     assert trace.answer == "Готово: нагадаю 15 грудня."
@@ -114,21 +116,21 @@ def test_yes_runs_the_call_once_and_the_model_reads_its_result(
     assert json.loads(str(call.result))["key"] == reminder.key
 
 
-def test_after_the_yes_the_model_reads_the_same_context_and_the_summary_stays(
+async def test_after_the_yes_the_model_reads_the_same_context_and_the_summary_stays(
     reminder_tool: AgentTool,
 ) -> None:
     model = asks_to_remind(remind())
     agent = make_agent(model, reminder_tool)
     summary = SummaryCall(prompt_version="v1", folded_turns=2, cost_usd=0.0003)
     history = ({"role": "user", "content": "Яка пеня?"}, {"role": "assistant", "content": "0,1 %"})
-    waiting = agent.run(
+    waiting = await agent.run(
         "Нагадай про оплату 15 грудня",
         history=history,
         context="# Farmer profile\n- region: Одеська область",
         summary=summary,
     )
 
-    trace = agent.resume(waiting.thread_id, approved=True)
+    trace = await agent.resume(waiting.thread_id, approved=True)
 
     # the request goes on where it stopped: the context is the run's, not built again
     assert model.requests[1]["system"] == model.requests[0]["system"]
@@ -137,14 +139,14 @@ def test_after_the_yes_the_model_reads_the_same_context_and_the_summary_stays(
     assert waiting.summary == trace.summary == summary  # each line of the thread is the request
 
 
-def test_no_writes_nothing_and_tells_the_model_not_to_retry(
+async def test_no_writes_nothing_and_tells_the_model_not_to_retry(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(remind())
     agent = make_agent(model, reminder_tool)
-    waiting = agent.run("Нагадай про оплату 15 грудня")
+    waiting = await agent.run("Нагадай про оплату 15 грудня")
 
-    trace = agent.resume(waiting.thread_id, approved=False)
+    trace = await agent.resume(waiting.thread_id, approved=False)
 
     assert store.all() == ()
     [result] = tool_results(model, 1)
@@ -155,26 +157,26 @@ def test_no_writes_nothing_and_tells_the_model_not_to_retry(
     assert trace.stop_reason == StopReason.ANSWERED
 
 
-def test_a_second_yes_to_the_same_question_is_refused_and_writes_nothing_more(
+async def test_a_second_yes_to_the_same_question_is_refused_and_writes_nothing_more(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     agent = make_agent(asks_to_remind(remind()), reminder_tool)
-    waiting = agent.run("Нагадай про оплату 15 грудня")
-    agent.resume(waiting.thread_id, approved=True)
+    waiting = await agent.run("Нагадай про оплату 15 грудня")
+    await agent.resume(waiting.thread_id, approved=True)
 
     with pytest.raises(NothingToConfirm):
-        agent.resume(waiting.thread_id, approved=True)  # a double tap in the bot
+        await agent.resume(waiting.thread_id, approved=True)  # a double tap in the bot
     assert len(store.all()) == 1
 
 
-def test_an_unknown_thread_has_nothing_to_confirm(reminder_tool: AgentTool) -> None:
+async def test_an_unknown_thread_has_nothing_to_confirm(reminder_tool: AgentTool) -> None:
     agent = make_agent(asks_to_remind(remind()), reminder_tool)
 
     with pytest.raises(NothingToConfirm):
-        agent.resume("no-such-thread", approved=True)
+        await agent.resume("no-such-thread", approved=True)
 
 
-def test_the_same_reminder_confirmed_in_two_requests_is_saved_once(
+async def test_the_same_reminder_confirmed_in_two_requests_is_saved_once(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = FakeModel(
@@ -184,9 +186,11 @@ def test_the_same_reminder_confirmed_in_two_requests_is_saved_once(
         turn("Таке нагадування вже є."),
     )
     agent = make_agent(model, reminder_tool)
-    agent.resume(agent.run("Нагадай про оплату").thread_id, approved=True)
+    first = await agent.run("Нагадай про оплату")
+    await agent.resume(first.thread_id, approved=True)
 
-    agent.resume(agent.run("Нагадай ще раз про оплату").thread_id, approved=True)
+    second = await agent.run("Нагадай ще раз про оплату")
+    await agent.resume(second.thread_id, approved=True)
 
     assert len(store.all()) == 1
     [result] = tool_results(model, 3)
@@ -194,16 +198,18 @@ def test_the_same_reminder_confirmed_in_two_requests_is_saved_once(
 
 
 @pytest.mark.parametrize("answer", ["ні", "так", 1, None])
-def test_only_a_bool_is_an_answer_and_nothing_is_written_on_another(
+async def test_only_a_bool_is_an_answer_and_nothing_is_written_on_another(
     reminder_tool: AgentTool, store: ReminderStore, answer: object
 ) -> None:
     agent = make_agent(asks_to_remind(remind()), reminder_tool)
-    waiting = agent.run("Нагадай про оплату")
+    waiting = await agent.run("Нагадай про оплату")
 
     with pytest.raises(TypeError, match="bool"):
-        agent.resume(waiting.thread_id, approved=answer)  # type: ignore[arg-type]
+        await agent.resume(waiting.thread_id, approved=answer)  # type: ignore[arg-type]
     assert store.all() == ()
-    assert agent.resume(waiting.thread_id, approved=False).stop_reason == StopReason.ANSWERED
+    assert (await agent.resume(waiting.thread_id, approved=False)).stop_reason == (
+        StopReason.ANSWERED
+    )
 
 
 class Gate:
@@ -230,52 +236,48 @@ class Gate:
         return Tool(description=description, args=QueryArgs, func=write, output=Found, check=check)
 
 
-def test_a_yes_approves_only_what_the_farmer_was_shown() -> None:
+async def test_a_yes_approves_only_what_the_farmer_was_shown() -> None:
     gate = Gate(passing={"a"})
     both = turn("", ask("send", "A", query="a"), ask("send", "B", query="b"))
     model = FakeModel(both, turn("ok"))
     agent = make_agent(model, gate.tool())
-    waiting = agent.run("Надішли обидва")
+    waiting = await agent.run("Надішли обидва")
     assert [action.call_id for action in waiting.awaiting] == ["A"]
 
     gate.passing.add("b")  # B would pass now, but the farmer was never asked about it
-    agent.resume(waiting.thread_id, approved=True)
+    await agent.resume(waiting.thread_id, approved=True)
 
     assert gate.writes == ["a"]
     assert tool_results(model, 1)[1]["is_error"] is True
 
 
-def test_a_double_tap_at_once_runs_the_call_once() -> None:
+async def test_a_double_tap_at_once_runs_the_call_once() -> None:
     gate = Gate(passing={"a"}, check_s=0.2)  # both taps arrive while the first is checking
     model = FakeModel(turn("", ask("send", "A", query="a")), turn("ok"))
     agent = make_agent(model, gate.tool())
-    thread_id = agent.run("Надішли").thread_id
+    thread_id = (await agent.run("Надішли")).thread_id
     outcomes: list[object] = []
 
-    def tap() -> None:
+    async def tap() -> None:
         try:
-            outcomes.append(agent.resume(thread_id, approved=True).stop_reason)
+            outcomes.append((await agent.resume(thread_id, approved=True)).stop_reason)
         except NothingToConfirm as error:
             outcomes.append(type(error))
 
-    taps = [threading.Thread(target=tap) for _ in range(2)]
-    for one in taps:
-        one.start()
-    for one in taps:
-        one.join()
+    await asyncio.gather(tap(), tap())  # two requests of the service at once
 
     assert gate.writes == ["a"]
     assert sorted(map(str, outcomes)) == sorted(map(str, [StopReason.ANSWERED, NothingToConfirm]))
     assert len(model.requests) == 2
 
 
-def test_a_finished_request_is_dropped_from_the_checkpoint(reminder_tool: AgentTool) -> None:
+async def test_a_finished_request_is_dropped_from_the_checkpoint(reminder_tool: AgentTool) -> None:
     agent = make_agent(asks_to_remind(remind()), reminder_tool)
-    waiting = agent.run("Нагадай про оплату")
+    waiting = await agent.run("Нагадай про оплату")
     config = {"configurable": {"thread_id": waiting.thread_id}}
     assert agent.checkpointer.get_tuple(config) is not None  # type: ignore[arg-type]
 
-    agent.resume(waiting.thread_id, approved=True)
+    await agent.resume(waiting.thread_id, approved=True)
 
     assert agent.checkpointer.get_tuple(config) is None  # type: ignore[arg-type]
 
@@ -283,13 +285,13 @@ def test_a_finished_request_is_dropped_from_the_checkpoint(reminder_tool: AgentT
 # --- refused before the farmer is asked
 
 
-def test_a_missing_argument_goes_back_to_the_model_without_asking_the_farmer(
+async def test_a_missing_argument_goes_back_to_the_model_without_asking_the_farmer(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     call = ask("save_reminder", "r1", contract_id="k_001", kind="payment", note="оплата")
     model = FakeModel(turn("Збережу.", call), turn("На яку дату нагадати?"))
 
-    trace = make_agent(model, reminder_tool).run("Нагадай про оплату")
+    trace = await make_agent(model, reminder_tool).run("Нагадай про оплату")
 
     assert trace.stop_reason == StopReason.ANSWERED
     assert trace.answer == "На яку дату нагадати?"
@@ -303,7 +305,7 @@ def test_a_missing_argument_goes_back_to_the_model_without_asking_the_farmer(
     ("changes", "words"),
     [({"due_date": "2026-11-01"}, "минула"), ({"contract_id": "k_404"}, "404")],
 )
-def test_a_call_the_tool_would_refuse_is_not_put_to_the_farmer(
+async def test_a_call_the_tool_would_refuse_is_not_put_to_the_farmer(
     reminder_tool: AgentTool,
     store: ReminderStore,
     changes: dict[str, JsonValue],
@@ -311,7 +313,7 @@ def test_a_call_the_tool_would_refuse_is_not_put_to_the_farmer(
 ) -> None:
     model = FakeModel(turn("Збережу.", remind(**changes)), turn("Не вийшло."))
 
-    trace = make_agent(model, reminder_tool).run("Нагадай про оплату")
+    trace = await make_agent(model, reminder_tool).run("Нагадай про оплату")
 
     assert trace.stop_reason == StopReason.ANSWERED
     [result] = tool_results(model, 1)
@@ -322,45 +324,45 @@ def test_a_call_the_tool_would_refuse_is_not_put_to_the_farmer(
 # --- several calls in one turn
 
 
-def test_two_reminders_in_one_turn_are_put_to_the_farmer_together(
+async def test_two_reminders_in_one_turn_are_put_to_the_farmer_together(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(remind("r1"), remind("r2", kind="delivery", due_date="2026-12-01"))
     agent = make_agent(model, reminder_tool)
 
-    waiting = agent.run("Нагадай про оплату і поставку")
+    waiting = await agent.run("Нагадай про оплату і поставку")
     assert [action.call_id for action in waiting.awaiting] == ["r1", "r2"]
 
-    agent.resume(waiting.thread_id, approved=False)
+    await agent.resume(waiting.thread_id, approved=False)
     assert store.all() == ()
     assert [result["content"] for result in tool_results(model, 1)] == [DECLINED, DECLINED]
 
 
-def test_a_read_only_call_in_the_same_turn_waits_too_and_runs_after_the_answer(
+async def test_a_read_only_call_in_the_same_turn_waits_too_and_runs_after_the_answer(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(ask("search_corpus", "s1", query="строк оплати"), remind())
     agent = make_agent(model, reminder_tool)
-    waiting = agent.run("Нагадай про оплату")
+    waiting = await agent.run("Нагадай про оплату")
 
     assert [action.call_id for action in waiting.awaiting] == ["r1"]  # only the side effect
-    agent.resume(waiting.thread_id, approved=False)
+    await agent.resume(waiting.thread_id, approved=False)
 
     search, reminder = tool_results(model, 1)
     assert "знайдено" in str(search["content"])
     assert reminder["content"] == DECLINED
 
 
-def test_a_bad_call_beside_a_good_one_does_not_reach_the_farmer(
+async def test_a_bad_call_beside_a_good_one_does_not_reach_the_farmer(
     reminder_tool: AgentTool, store: ReminderStore
 ) -> None:
     model = asks_to_remind(remind("r1"), remind("r2", due_date="2026-11-01"))
     agent = make_agent(model, reminder_tool)
 
-    waiting = agent.run("Нагадай двічі")
+    waiting = await agent.run("Нагадай двічі")
     assert [action.call_id for action in waiting.awaiting] == ["r1"]
 
-    agent.resume(waiting.thread_id, approved=True)
+    await agent.resume(waiting.thread_id, approved=True)
     good, bad = tool_results(model, 1)
     assert json.loads(str(good["content"]))["status"] == "saved"
     assert "минула" in str(bad["content"])
@@ -370,22 +372,22 @@ def test_a_bad_call_beside_a_good_one_does_not_reach_the_farmer(
 # --- time and trace
 
 
-def test_the_farmers_time_to_decide_does_not_count_against_the_request_timeout(
+async def test_the_farmers_time_to_decide_does_not_count_against_the_request_timeout(
     reminder_tool: AgentTool,
 ) -> None:
     clock = Clock()
     agent = make_agent(asks_to_remind(remind()), reminder_tool, clock=clock)
-    waiting = agent.run("Нагадай про оплату")
+    waiting = await agent.run("Нагадай про оплату")
 
     clock.now += 600  # ten minutes in the bot, past the request's 60 s
-    trace = agent.resume(waiting.thread_id, approved=True)
+    trace = await agent.resume(waiting.thread_id, approved=True)
 
     assert trace.stop_reason == StopReason.ANSWERED
     assert trace.paused_s == 600
     assert trace.latency_s == 0  # the hand-moved clock: the agent itself took no time
 
 
-def test_the_pauses_of_two_questions_in_one_request_add_up(reminder_tool: AgentTool) -> None:
+async def test_the_pauses_of_two_questions_in_one_request_add_up(reminder_tool: AgentTool) -> None:
     clock = Clock()
     model = FakeModel(
         turn("Збережу оплату.", remind("r1")),
@@ -393,26 +395,26 @@ def test_the_pauses_of_two_questions_in_one_request_add_up(reminder_tool: AgentT
         turn("Готово."),
     )
     agent = make_agent(model, reminder_tool, clock=clock)
-    thread_id = agent.run("Нагадай про оплату і поставку").thread_id
+    thread_id = (await agent.run("Нагадай про оплату і поставку")).thread_id
 
     clock.now += 100
-    second_question = agent.resume(thread_id, approved=True)
+    second_question = await agent.resume(thread_id, approved=True)
     clock.now += 100
-    trace = agent.resume(thread_id, approved=True)
+    trace = await agent.resume(thread_id, approved=True)
 
     assert second_question.stop_reason == StopReason.AWAITING_CONFIRMATION
     assert trace.paused_s == 200
     assert trace.stop_reason == StopReason.ANSWERED
 
 
-def test_the_run_and_its_continuation_are_two_lines_of_one_thread(
+async def test_the_run_and_its_continuation_are_two_lines_of_one_thread(
     reminder_tool: AgentTool, tmp_path: Path
 ) -> None:
     agent = make_agent(asks_to_remind(remind()), reminder_tool)
     traces = tmp_path / "traces.jsonl"
-    waiting = agent.run("Нагадай про оплату", trace_file=traces)
+    waiting = await agent.run("Нагадай про оплату", trace_file=traces)
 
-    agent.resume(waiting.thread_id, approved=True, trace_file=traces)
+    await agent.resume(waiting.thread_id, approved=True, trace_file=traces)
 
     first, second = read_jsonl(traces, Trace)
     assert first.thread_id == second.thread_id == waiting.thread_id

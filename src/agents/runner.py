@@ -24,8 +24,14 @@ ends, traces.jsonl every trace line, outbox/ the reminders and the profile of ea
 summary.md is written last, then the folder is renamed to <start>/. A run that crashes stays
 .partial, for a look at what it did; a folder of the same start, finished or not, is never
 overwritten.
+
+The runner is async, as the agent is, but runs the tasks one after another: a task's run is
+measured alone (latency, cost), and the tasks of one farmer share the MCP servers. It is for the
+CLI only (scripts/run_agent_tasks.py): its own SQLite and file calls stay sync and would hold the
+loop for a moment, which no other request waits on there. The service must not call it.
 """
 
+import asyncio
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -81,7 +87,7 @@ class RunnerSetup:
     today: date  # the task set's day
     summarizer: Summarizer  # folds a long dialogue (prompts/summary_v1.md), as the bot's does
     clock: Callable[[], float] = field(default=time.monotonic)
-    sleep: Sleep = field(default=time.sleep)
+    sleep: Sleep = field(default=asyncio.sleep)
 
 
 class RunSummary(BaseModel):
@@ -100,7 +106,9 @@ class RunSummary(BaseModel):
     latency_p95_s: float
 
 
-def run_task(task: Task, setup: RunnerSetup, outbox: Path, trace_file: Path | None) -> TaskResult:
+async def run_task(
+    task: Task, setup: RunnerSetup, outbox: Path, trace_file: Path | None
+) -> TaskResult:
     """One task from its earlier sessions to the question and the check; the outbox gets a
     folder of this task."""
     folder = outbox / task.id
@@ -113,12 +121,12 @@ def run_task(task: Task, setup: RunnerSetup, outbox: Path, trace_file: Path | No
         save_reminder_tool(store, shelf, today=lambda: setup.today),
         *profile_tools(memory.profile),
     )
-    earlier = _earlier(task, setup, tools, memory, trace_file)
+    earlier = await _earlier(task, setup, tools, memory, trace_file)
     before = len(store.all())  # the question's own reminders: not those of the earlier sessions
     # the faults and tightened limits of a task are for its own question, not for the sessions
     # that set it up
     agent = _agent(setup, tools, task.limits_from(setup.config), task.faults)
-    own, _ = _turn(agent, memory, Dialogue(), task.question, task.confirm, trace_file)
+    own, _ = await _turn(agent, memory, Dialogue(), task.question, task.confirm, trace_file)
     run = TaskRun(
         traces=own.traces,
         approved=own.approved,
@@ -129,7 +137,7 @@ def run_task(task: Task, setup: RunnerSetup, outbox: Path, trace_file: Path | No
     return check_task(task, run)
 
 
-def run_tasks(
+async def run_tasks(
     tasks: Sequence[Task], setup: RunnerSetup, results_dir: Path, started: datetime
 ) -> Path:
     """Run every task in order; returns the finished run's folder."""
@@ -142,7 +150,7 @@ def run_tasks(
     results = []
     with (partial / RESULTS_NAME).open("w", encoding="utf-8") as file:
         for task in tasks:
-            result = run_task(task, setup, partial / OUTBOX_NAME, partial / TRACES_NAME)
+            result = await run_task(task, setup, partial / OUTBOX_NAME, partial / TRACES_NAME)
             file.write(f"{result.model_dump_json()}\n")
             file.flush()
             results.append(result)
@@ -243,7 +251,7 @@ def _agent(
     )
 
 
-def _earlier(
+async def _earlier(
     task: Task,
     setup: RunnerSetup,
     tools: Sequence[AgentTool],
@@ -257,13 +265,15 @@ def _earlier(
         agent = _agent(setup, tools, setup.config.limits, faults=())
         dialogue = Dialogue()
         for step in session:
-            turn, dialogue = _turn(agent, memory, dialogue, step.question, step.confirm, trace_file)
+            turn, dialogue = await _turn(
+                agent, memory, dialogue, step.question, step.confirm, trace_file
+            )
             _give_feedback(memory, turn.traces[-1], step.feedback)
             runs.append(turn)
     return tuple(runs)
 
 
-def _turn(
+async def _turn(
     agent: Agent,
     memory: Memory,
     dialogue: Dialogue,
@@ -273,7 +283,7 @@ def _turn(
 ) -> tuple[TurnRun, Dialogue]:
     """One question and every answer of the farmer to the agent's questions about an action;
     the dialogue to give the next question of the session."""
-    trace, dialogue = ask(agent, memory, dialogue, question, trace_file)
+    trace, dialogue = await ask(agent, memory, dialogue, question, trace_file)
     traces = [trace]
     approved: set[str] = set()
     # each question costs a model call, so a run asks at most max_steps times
@@ -283,7 +293,9 @@ def _turn(
         yes = yes_to_actions is True  # a question the task does not expect is declined
         if yes:
             approved.update(action.call_id for action in trace.awaiting)
-        trace, dialogue = confirm(agent, dialogue, trace, approved=yes, trace_file=trace_file)
+        trace, dialogue = await confirm(
+            agent, dialogue, trace, approved=yes, trace_file=trace_file
+        )
         traces.append(trace)
     return TurnRun(traces=tuple(traces), approved=frozenset(approved)), dialogue
 

@@ -37,21 +37,21 @@ or any stop but end_turn and tool_use (refusal, max_tokens, a full context windo
 An API error that means the request itself is wrong (bad key, bad request) is raised, as in
 stages 1 and 2.
 
-The tool calls of one turn run in parallel and share one wait of tool_timeout_s, retries
-included: no retry pause is started past it. Python cannot kill a thread, so a call over the
-timeout is abandoned, not stopped: the agent stops waiting and goes on, the thread finishes its
-attempt in the background. That is safe for read-only tools; a tool with a side effect has an
-idempotency key, so the model asking again finds the first write (reminders.py). A thread that
-never finishes also keeps the
-process from exiting, since Python joins worker threads at exit: real tools must have their own
-timeouts (HTTP, Qdrant) shorter than tool_timeout_s.
+The agent is async: the service runs every request on one event loop, so the graph runs with
+ainvoke, the model call is awaited, and nothing in a node may block. The tool calls of one turn
+run as tasks side by side and share one wait of tool_timeout_s, retries included: no retry pause
+is started past it. A call over the timeout is cancelled. An MCP call stops there; a local tool
+runs in a worker thread (tools.py), which Python cannot kill, so its attempt finishes in the
+background. That is safe for read-only tools; a tool with a side effect has an idempotency key,
+so the model asking again finds the first write (reminders.py). A thread that never finishes
+also keeps the process from exiting, since Python joins worker threads at exit: real tools must
+have their own timeouts (HTTP, Qdrant) shorter than tool_timeout_s.
 """
 
+import asyncio
 import logging
-import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -130,7 +130,7 @@ CHECKPOINT_TYPES = (
 
 logger = logging.getLogger(__name__)
 
-type Guarded = Callable[[AgentTool, ToolRequest], Outcome]
+type Guarded = Callable[[AgentTool, ToolRequest], Awaitable[Outcome]]
 type Update = dict[str, object]
 
 
@@ -175,12 +175,13 @@ class Agent:
     clock: Callable[[], float] = field(default=time.monotonic)
     retry: RetryPolicy = RetryPolicy()  # configs/agent.yaml `retries`
     faults: FaultPlan = NO_FAULTS  # FaultPlan.from_env() when FAULTS is set
-    sleep: Sleep = field(default=time.sleep)  # between retries; tests pass one that only counts
+    sleep: Sleep = field(default=asyncio.sleep)  # between retries; tests pass one that counts
     # where a run waits for the farmer's answer; shared by run() and resume() of this agent
     checkpointer: BaseCheckpointSaver[str] = field(default_factory=new_checkpointer)
-    # one resume at a time: a double tap must find the question answered, not run the call twice
-    resume_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False, compare=False
+    # one resume at a time: a double tap must find the question answered, not run the call twice.
+    # An asyncio.Lock serves the one event loop it is first used on: the service has one
+    resume_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -190,7 +191,7 @@ class Agent:
         if duplicates:
             raise ValueError(f"duplicate tool names: {', '.join(duplicates)}")
 
-    def run(
+    async def run(
         self,
         question: str,
         trace_file: Path | None = None,
@@ -206,14 +207,16 @@ class Agent:
         request; a single question gives none of them.
         """
         state = self._initial_state(question, history, context, summary)
-        return self._invoke(uuid4().hex, state, trace_file)
+        return await self._invoke(uuid4().hex, state, trace_file)
 
-    def resume(self, thread_id: str, *, approved: bool, trace_file: Path | None = None) -> Trace:
+    async def resume(
+        self, thread_id: str, *, approved: bool, trace_file: Path | None = None
+    ) -> Trace:
         """Go on with a run that waits for the farmer; `approved` is the farmer's own answer."""
         if not isinstance(approved, bool):  # "ні" is a true string: only a real bool is an answer
             raise TypeError(f"approved must be a bool, not {type(approved).__name__}")
-        with self.resume_lock:
-            waiting = self._graph().get_state(self._config(thread_id)).interrupts
+        async with self.resume_lock:
+            waiting = (await self._graph().aget_state(self._config(thread_id))).interrupts
             if not waiting:  # answered already (a second tap on «так») or unknown
                 raise NothingToConfirm(f"thread {thread_id}: no action waits for a confirmation")
             question = waiting[0].value
@@ -223,13 +226,13 @@ class Agent:
                 "shown": [action.call_id for action in question["actions"]],
                 "paused_s": max(0.0, self.clock() - question["asked_s"]),
             }
-            return self._invoke(thread_id, Command(resume=answer), trace_file)
+            return await self._invoke(thread_id, Command(resume=answer), trace_file)
 
-    def _invoke(
+    async def _invoke(
         self, thread_id: str, given: AgentState | Command[str], trace_file: Path | None
     ) -> Trace:
         started_at = datetime.now().astimezone()
-        state = self._graph().invoke(given, self._config(thread_id))
+        state = await self._graph().ainvoke(given, self._config(thread_id))
         waiting = state.get("__interrupt__", ())
         awaiting = tuple(waiting[0].value["actions"]) if waiting else ()
         trace = Trace(
@@ -251,9 +254,9 @@ class Agent:
             summary=state["summary"],
         )
         if not awaiting:  # nothing more to resume: the checkpoint would only keep memory
-            self.checkpointer.delete_thread(thread_id)
-        if trace_file is not None:
-            append_trace(trace, trace_file)
+            await self.checkpointer.adelete_thread(thread_id)
+        if trace_file is not None:  # a file write: off the loop
+            await asyncio.to_thread(append_trace, trace, trace_file)
         return trace
 
     def _config(self, thread_id: str) -> RunnableConfig:
@@ -301,14 +304,14 @@ class Agent:
 
     # --- nodes: each returns only the keys it changes, as new objects
 
-    def _check(self, state: AgentState) -> Update:
+    async def _check(self, state: AgentState) -> Update:
         elapsed_s = self.clock() - state["started_s"] - state["paused_s"]
         reason = stop_reason(state["usage"], self.limits, elapsed_s=elapsed_s)
         return {} if reason is None else {"stop_reason": reason}
 
-    def _call_model(self, state: AgentState) -> Update:
+    async def _call_model(self, state: AgentState) -> Update:
         try:
-            turn = self.model.call(
+            turn = await self.model.call(
                 system=state["system"],
                 messages=state["messages"],
                 tools=[tool.spec for tool in self.tools],
@@ -343,12 +346,12 @@ class Agent:
             return {**update, "stop_reason": StopReason.ANSWERED, "answer": turn.text}
         return {**update, "pending": turn.tool_requests}
 
-    def _confirm(self, state: AgentState) -> Update:
+    async def _confirm(self, state: AgentState) -> Update:
         """Put the turn's calls with a side effect to the farmer; the run waits here for resume().
 
         Run again from its start on resume: before interrupt() it only checks.
         """
-        asked, blocked = self._sort_side_effects(state["pending"])
+        asked, blocked = await self._sort_side_effects(state["pending"])
         if not asked:
             return {"approved": (), "blocked": blocked}
         answer = interrupt({"asked_s": self.clock(), "actions": asked})
@@ -358,10 +361,11 @@ class Agent:
         approved = tuple(a.call_id for a in asked if a.call_id in shown)
         return {"approved": approved, "blocked": blocked, "paused_s": self._paused(state, answer)}
 
-    def _run_tools(self, state: AgentState) -> Update:
+    async def _run_tools(self, state: AgentState) -> Update:
         pending = tuple(state["pending"])
         may_run = [self._may_run(request, state["approved"]) for request in pending]
-        ran = iter(self._execute(tuple(r for r, ok in zip(pending, may_run, strict=True) if ok)))
+        to_run = tuple(r for r, ok in zip(pending, may_run, strict=True) if ok)
+        ran = iter(await self._execute(to_run))
         calls = tuple(
             next(ran) if ok else self._held(request, state["blocked"])
             for request, ok in zip(pending, may_run, strict=True)
@@ -375,7 +379,7 @@ class Agent:
             "blocked": {},
         }
 
-    def _finish(self, state: AgentState) -> Update:
+    async def _finish(self, state: AgentState) -> Update:
         reason = state["stop_reason"]
         if reason is None or reason == StopReason.ANSWERED:
             return {}
@@ -383,7 +387,7 @@ class Agent:
 
     # --- confirmation
 
-    def _sort_side_effects(
+    async def _sort_side_effects(
         self, requests: Sequence[ToolRequest]
     ) -> tuple[tuple[PendingAction, ...], dict[str, str]]:
         """The calls with a side effect: those to ask the farmer about, and those refused, why."""
@@ -395,7 +399,7 @@ class Agent:
             if tool is None or not tool.side_effect:
                 continue
             try:
-                tool.check_arguments(request.arguments)
+                await tool.check_arguments(request.arguments)
             # any failure: the model reads why, the farmer is not asked, and the call never runs
             except Exception as error:
                 if not isinstance(error, InvalidArguments | ToolRefused):  # a bug, not a refusal
@@ -441,34 +445,40 @@ class Agent:
     def _by_name(self) -> dict[str, AgentTool]:
         return {tool.name: tool for tool in self.tools}
 
-    def _execute(self, requests: tuple[ToolRequest, ...]) -> tuple[ToolCall, ...]:
-        """Run the calls of one turn in parallel; wait for them at most tool_timeout_s."""
+    async def _execute(self, requests: tuple[ToolRequest, ...]) -> tuple[ToolCall, ...]:
+        """Run the calls of one turn side by side; wait for them at most tool_timeout_s."""
         if not requests:  # every call of the turn was held for the farmer
             return ()
         by_name = self._by_name()
         tools = [by_name.get(request.name) for request in requests]
-        executor = ThreadPoolExecutor(max_workers=len(requests))
         started = time.perf_counter()
         # real time, not self.clock: the wait below is real too
         guarded = partial(self._guarded, deadline_s=time.monotonic() + self.limits.tool_timeout_s)
+        # a list in the order of the requests, not a dict by id: two calls never merge
+        tasks = [
+            None if tool is None else asyncio.create_task(_timed(guarded, tool, request))
+            for request, tool in zip(requests, tools, strict=True)
+        ]
+        running = [task for task in tasks if task is not None]
+        late: set[asyncio.Task[tuple[Outcome, float]]] = set()
         try:
-            # a list in the order of the requests, not a dict by id: two calls never merge
-            futures = [
-                None if tool is None else executor.submit(_timed, guarded, tool, request)
-                for request, tool in zip(requests, tools, strict=True)
-            ]
-            wait([f for f in futures if f is not None], timeout=self.limits.tool_timeout_s)
-            waited = time.perf_counter() - started
-            return tuple(
-                self._tool_call(request, tool, future, waited)
-                for request, tool, future in zip(requests, tools, futures, strict=True)
-            )
-        finally:
-            # not `with`: leaving a with-block waits for every thread, a stuck one included
-            executor.shutdown(wait=False, cancel_futures=True)
+            if running:  # asyncio.wait refuses none: every tool of the turn may be unknown
+                _, late = await asyncio.wait(running, timeout=self.limits.tool_timeout_s)
+        finally:  # over the timeout, or the request itself cancelled (the client went away)
+            unfinished = [task for task in running if not task.done()]
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)  # let each call unwind
+        waited = time.perf_counter() - started
+        return tuple(
+            self._tool_call(request, tool, task, waited, timed_out=task in late)
+            for request, tool, task in zip(requests, tools, tasks, strict=True)
+        )
 
-    def _guarded(self, tool: AgentTool, request: ToolRequest, *, deadline_s: float) -> Outcome:
-        return run_guarded(
+    async def _guarded(
+        self, tool: AgentTool, request: ToolRequest, *, deadline_s: float
+    ) -> Outcome:
+        return await run_guarded(
             tool,
             request.arguments,
             self.faults,
@@ -481,8 +491,10 @@ class Agent:
         self,
         request: ToolRequest,
         tool: AgentTool | None,
-        future: Future[tuple[Outcome, float]] | None,
+        task: asyncio.Task[tuple[Outcome, float]] | None,
         waited: float,
+        *,
+        timed_out: bool,
     ) -> ToolCall:
         def done(latency_s: float = waited, attempts: int = 0, **outcome: str) -> ToolCall:
             if "error" in outcome:
@@ -497,13 +509,15 @@ class Agent:
                 **outcome,
             )
 
-        if future is None:
+        if task is None:
             return done(latency_s=0, error=f"unknown tool: {request.name}")
-        if not future.done():
+        if timed_out:  # still running at tool_timeout_s
             return done(error=f"timeout after {self.limits.tool_timeout_s:g} s")
-        if (bug := future.exception()) is not None:  # run_guarded itself failed
+        if task.cancelled():  # by something else: a task group inside the MCP client, ...
+            return done(error="CancelledError: the call was cancelled")
+        if (bug := task.exception()) is not None:  # run_guarded itself failed
             return done(error=f"{type(bug).__name__}: {bug}")
-        outcome, latency_s = future.result()
+        outcome, latency_s = task.result()
         attempts = outcome.attempts
         if outcome.error is not None:  # the tool's failure goes back to the model, the run goes on
             return done(latency_s, attempts, error=_worded(outcome.error))
@@ -513,12 +527,12 @@ class Agent:
         return done(latency_s, attempts, result=outcome.result)
 
 
-def _timed(
+async def _timed(
     guarded: Guarded, tool: AgentTool, request: ToolRequest
 ) -> tuple[Outcome, float]:
     """A guarded call's outcome and its own run time, retries included."""
     started = time.perf_counter()
-    outcome = guarded(tool, request)
+    outcome = await guarded(tool, request)
     return outcome, time.perf_counter() - started
 
 

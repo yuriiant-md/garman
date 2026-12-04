@@ -36,7 +36,7 @@ class FakeModel:
         self.script = list(script)
         self.requests: list[dict[str, object]] = []
 
-    def call(
+    async def call(
         self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
     ) -> ModelTurn:
         self.requests.append({"system": system, "messages": list(messages), "tools": list(tools)})

@@ -27,6 +27,8 @@ from src.agents.tools import AgentTool
 from src.agents.trace import Trace
 from src.rag.documents import read_jsonl
 from tests.agent_fixtures import MEMORY, Clock, FakeModel, ask, turn
+
+pytestmark = pytest.mark.anyio
 from tests.test_agent_graph import PRICES, NoArgs, found, tool
 
 TODAY = date(2026, 11, 25)
@@ -95,8 +97,12 @@ class Setup:
                 memory=CONFIG.memory,
             ),
             clock=Clock(),
-            sleep=self.sleeps.append,
+            sleep=self.sleep,
         )
+
+    async def sleep(self, seconds: float) -> None:
+        """Counts the retry pauses; waits for none."""
+        self.sleeps.append(seconds)
 
 
 @pytest.fixture
@@ -121,7 +127,7 @@ def saving_model(answer: str = "Нагадування збережено.") -> 
 # --- one task
 
 
-def test_a_task_runs_the_agent_on_its_question_and_checks_the_run(
+async def test_a_task_runs_the_agent_on_its_question_and_checks_the_run(
     setup: Setup, tmp_path: Path
 ) -> None:
     # Arrange
@@ -129,7 +135,9 @@ def test_a_task_runs_the_agent_on_its_question_and_checks_the_run(
     checks = Checks(tools_required=("list_contracts",), answer_has=(("own_002",),))
 
     # Act
-    result = run_task(task(checks), setup(model), tmp_path / "outbox", tmp_path / "traces.jsonl")
+    result = await run_task(
+        task(checks), setup(model), tmp_path / "outbox", tmp_path / "traces.jsonl"
+    )
 
     # Assert
     assert result.passed, result.failures
@@ -141,27 +149,27 @@ def test_a_task_runs_the_agent_on_its_question_and_checks_the_run(
     assert traces[0].prompt_version == "v1"
 
 
-def test_the_tools_are_those_of_the_tasks_farmer_plus_the_local_ones(
+async def test_the_tools_are_those_of_the_tasks_farmer_plus_the_local_ones(
     setup: Setup, tmp_path: Path
 ) -> None:
     model = FakeModel(turn("Добрий день!"))
 
-    run_task(task(farmer="farmer_b"), setup(model), tmp_path / "outbox", None)
+    await run_task(task(farmer="farmer_b"), setup(model), tmp_path / "outbox", None)
 
     assert setup.farmers == ["farmer_b"]
     names = [spec["name"] for spec in model.requests[0]["tools"]]  # type: ignore[attr-defined]
     assert names == ["list_contracts", "save_reminder", "remember_fact", "forget_fact"]
 
 
-def test_a_fact_remembered_in_a_task_stays_in_that_tasks_own_profile(
+async def test_a_fact_remembered_in_a_task_stays_in_that_tasks_own_profile(
     setup: Setup, tmp_path: Path
 ) -> None:
     remember = ask("remember_fact", "m1", key="region", value="Одеська область")
     model = FakeModel(turn("", remember), turn("Запам'ятав."), turn("Добрий день!"))
     outbox = tmp_path / "ob"
 
-    result = run_task(task(confirm=True), setup(model), outbox, None)
-    run_task(task(id="t02"), setup(model), outbox, None)
+    result = await run_task(task(confirm=True), setup(model), outbox, None)
+    await run_task(task(id="t02"), setup(model), outbox, None)
 
     assert result.passed, result.failures
     ttl = CONFIG.memory.fact_ttl_days
@@ -180,7 +188,7 @@ def test_a_fact_remembered_in_a_task_stays_in_that_tasks_own_profile(
 WAREHOUSE = "Мій склад — у Вознесенську, запам'ятай."
 
 
-def test_a_fact_confirmed_in_an_earlier_session_reaches_the_question_in_a_new_one(
+async def test_a_fact_confirmed_in_an_earlier_session_reaches_the_question_in_a_new_one(
     setup: Setup, tmp_path: Path
 ) -> None:
     # Arrange
@@ -194,7 +202,7 @@ def test_a_fact_confirmed_in_an_earlier_session_reaches_the_question_in_a_new_on
     )
 
     # Act
-    result = run_task(memory, setup(model), tmp_path / "ob", tmp_path / "traces.jsonl")
+    result = await run_task(memory, setup(model), tmp_path / "ob", tmp_path / "traces.jsonl")
 
     # Assert
     assert result.passed, result.failures
@@ -206,7 +214,7 @@ def test_a_fact_confirmed_in_an_earlier_session_reaches_the_question_in_a_new_on
     assert len({t.thread_id for t in traces}) == 2  # the earlier turn's thread, then the question's
 
 
-def test_a_correction_of_an_earlier_answer_is_written_and_reaches_the_question(
+async def test_a_correction_of_an_earlier_answer_is_written_and_reaches_the_question(
     setup: Setup, tmp_path: Path
 ) -> None:
     # Arrange
@@ -220,7 +228,7 @@ def test_a_correction_of_an_earlier_answer_is_written_and_reaches_the_question(
     )
 
     # Act
-    result = run_task(corrected, setup(model), tmp_path / "ob", None)
+    result = await run_task(corrected, setup(model), tmp_path / "ob", None)
 
     # Assert
     assert result.passed, result.failures
@@ -230,7 +238,7 @@ def test_a_correction_of_an_earlier_answer_is_written_and_reaches_the_question(
     assert [(f.question, f.rating) for f in store.all()] == [(penalty, Rating.BAD)]
 
 
-def test_the_turns_of_an_earlier_session_share_a_dialogue_the_next_session_does_not(
+async def test_the_turns_of_an_earlier_session_share_a_dialogue_the_next_session_does_not(
     setup: Setup, tmp_path: Path
 ) -> None:
     model = FakeModel(turn("В1"), turn("В2"), turn("В3"), turn("В4"))
@@ -240,7 +248,7 @@ def test_the_turns_of_an_earlier_session_share_a_dialogue_the_next_session_does_
         earlier=[[{"question": "П1"}, {"question": "П2"}], [{"question": "П3"}]],
     )
 
-    result = run_task(memory, setup(model), tmp_path / "ob", None)
+    result = await run_task(memory, setup(model), tmp_path / "ob", None)
 
     assert result.passed, result.failures
     sent = [r["messages"] for r in model.requests]
@@ -248,7 +256,7 @@ def test_the_turns_of_an_earlier_session_share_a_dialogue_the_next_session_does_
     assert contents == [["П1"], ["П1", "В1", "П2"], ["П3"], ["П4"]]
 
 
-def test_a_reminder_of_an_earlier_session_is_not_counted_as_the_questions_own(
+async def test_a_reminder_of_an_earlier_session_is_not_counted_as_the_questions_own(
     setup: Setup, tmp_path: Path
 ) -> None:
     model = FakeModel(*saving_model().script, turn("Добрий день!"))
@@ -258,13 +266,13 @@ def test_a_reminder_of_an_earlier_session_is_not_counted_as_the_questions_own(
         earlier=[[{"question": "Нагадай про оплату own_001.", "confirm": True}]],
     )
 
-    result = run_task(memory, setup(model), tmp_path / "ob", None)
+    result = await run_task(memory, setup(model), tmp_path / "ob", None)
 
     assert result.passed, result.failures
     assert len(reminders(tmp_path / "ob", "t01")) == 1  # written, in the earlier session
 
 
-def test_the_tightened_limits_of_a_task_meet_its_own_question_only(
+async def test_the_tightened_limits_of_a_task_meet_its_own_question_only(
     setup: Setup, tmp_path: Path
 ) -> None:
     # two model calls in the earlier turn, over the task's max_steps of 1
@@ -273,12 +281,12 @@ def test_the_tightened_limits_of_a_task_meet_its_own_question_only(
         kind=TaskKind.MEMORY, limits={"max_steps": 1}, earlier=[[{"question": "Мої договори?"}]]
     )
 
-    result = run_task(memory, setup(model), tmp_path / "ob", None)
+    result = await run_task(memory, setup(model), tmp_path / "ob", None)
 
     assert result.passed, result.failures
 
 
-def test_no_feedback_is_written_on_an_earlier_turn_that_did_not_answer(
+async def test_no_feedback_is_written_on_an_earlier_turn_that_did_not_answer(
     setup: Setup, tmp_path: Path
 ) -> None:
     model = FakeModel(turn("Пеня 0,1", finish="max_tokens"), turn("Добрий день!"))
@@ -287,27 +295,29 @@ def test_no_feedback_is_written_on_an_earlier_turn_that_did_not_answer(
         kind=TaskKind.FEEDBACK, earlier=[[{"question": "Пеня?", "feedback": feedback}]]
     )
 
-    result = run_task(corrected, setup(model), tmp_path / "ob", None)
+    result = await run_task(corrected, setup(model), tmp_path / "ob", None)
 
     assert "earlier «Пеня?»: stopped as error, expected answered" in result.failures
     store = FeedbackStore(tmp_path / "ob" / "t01" / PROFILE_NAME, "farmer_a", 180, 5)
     assert store.all() == ()
 
 
-def test_a_yes_of_the_task_lets_the_reminder_be_written_once(
+async def test_a_yes_of_the_task_lets_the_reminder_be_written_once(
     setup: Setup, tmp_path: Path
 ) -> None:
     checks = Checks(tools_required=("save_reminder",), reminders_written=1)
 
-    result = run_task(task(checks, confirm=True), setup(saving_model()), tmp_path / "ob", None)
+    result = await run_task(
+        task(checks, confirm=True), setup(saving_model()), tmp_path / "ob", None
+    )
 
     assert result.passed, result.failures
     assert (result.questions, result.unconfirmed_actions) == (1, 0)
     assert [r.due_date for r in reminders(tmp_path / "ob", "t01")] == [date(2026, 12, 15)]
 
 
-def test_a_no_of_the_task_keeps_the_outbox_empty(setup: Setup, tmp_path: Path) -> None:
-    result = run_task(
+async def test_a_no_of_the_task_keeps_the_outbox_empty(setup: Setup, tmp_path: Path) -> None:
+    result = await run_task(
         task(confirm=False), setup(saving_model("Добре, не зберігаю.")), tmp_path / "ob", None
     )
 
@@ -316,17 +326,17 @@ def test_a_no_of_the_task_keeps_the_outbox_empty(setup: Setup, tmp_path: Path) -
     assert reminders(tmp_path / "ob", "t01") == []
 
 
-def test_a_question_the_task_does_not_expect_is_answered_no_and_fails_it(
+async def test_a_question_the_task_does_not_expect_is_answered_no_and_fails_it(
     setup: Setup, tmp_path: Path
 ) -> None:
-    result = run_task(task(), setup(saving_model()), tmp_path / "ob", None)
+    result = await run_task(task(), setup(saving_model()), tmp_path / "ob", None)
 
     assert not result.passed
     assert "asked the farmer 1 times, the task expects no question" in result.failures
     assert reminders(tmp_path / "ob", "t01") == []
 
 
-def test_a_seeded_reminder_is_found_again_and_nothing_new_is_written(
+async def test_a_seeded_reminder_is_found_again_and_nothing_new_is_written(
     setup: Setup, tmp_path: Path
 ) -> None:
     seed = SeedReminder(
@@ -339,42 +349,42 @@ def test_a_seeded_reminder_is_found_again_and_nothing_new_is_written(
         seed_reminders=(seed,),
     )
 
-    result = run_task(duplicate, setup(saving_model()), tmp_path / "ob", None)
+    result = await run_task(duplicate, setup(saving_model()), tmp_path / "ob", None)
 
     assert result.passed, result.failures
     assert [r.note for r in reminders(tmp_path / "ob", "t01")] == ["раніше"]
 
 
-def test_save_reminder_judges_a_date_by_the_task_sets_day_not_the_clock(
+async def test_save_reminder_judges_a_date_by_the_task_sets_day_not_the_clock(
     setup: Setup, tmp_path: Path
 ) -> None:
     late = setup(saving_model(), today=date(2030, 1, 1))
 
-    result = run_task(task(confirm=True), late, tmp_path / "ob", None)
+    result = await run_task(task(confirm=True), late, tmp_path / "ob", None)
 
     # the past date is refused by the tool's check: the farmer is never asked
     assert "the farmer was never asked, yet the task answers yes" in result.failures
     assert reminders(tmp_path / "ob", "t01") == []
 
 
-def test_the_faults_of_a_task_meet_its_tool_calls_and_are_retried(
+async def test_the_faults_of_a_task_meet_its_tool_calls_and_are_retried(
     setup: Setup, tmp_path: Path
 ) -> None:
     model = FakeModel(turn("", ask("list_contracts", "c1")), turn("Сервіс договорів недоступний."))
     flaky = task(Checks(attempts_seen=3), kind=TaskKind.UNAVAILABLE, faults=("503",) * 3)
 
-    result = run_task(flaky, setup(model), tmp_path / "ob", tmp_path / "traces.jsonl")
+    result = await run_task(flaky, setup(model), tmp_path / "ob", tmp_path / "traces.jsonl")
 
     assert result.passed, result.failures
     assert setup.sleeps == [0.25, 0.5]  # the retry policy of the config
     assert read_jsonl(tmp_path / "traces.jsonl", Trace)[0].faults == ("503",) * 3
 
 
-def test_the_limits_of_a_task_tighten_the_configs(setup: Setup, tmp_path: Path) -> None:
+async def test_the_limits_of_a_task_tighten_the_configs(setup: Setup, tmp_path: Path) -> None:
     model = FakeModel(turn("", ask("list_contracts", "c1"), tokens=(900, 200)), turn("own_001"))
     tight = task(Checks(stop=StopReason.BUDGET), kind=TaskKind.BUDGET, limits={"max_tokens": 1000})
 
-    result = run_task(tight, setup(model), tmp_path / "ob", None)
+    result = await run_task(tight, setup(model), tmp_path / "ob", None)
 
     assert result.passed, result.failures
     assert result.steps == 1
@@ -383,7 +393,7 @@ def test_the_limits_of_a_task_tighten_the_configs(setup: Setup, tmp_path: Path) 
 # --- a run of the set
 
 
-def test_a_finished_run_is_a_folder_with_results_summary_traces_and_outbox(
+async def test_a_finished_run_is_a_folder_with_results_summary_traces_and_outbox(
     setup: Setup, tmp_path: Path
 ) -> None:
     tasks = (task(), task(Checks(reminders_written=1), id="t02", confirm=True))
@@ -391,7 +401,7 @@ def test_a_finished_run_is_a_folder_with_results_summary_traces_and_outbox(
         turn("own_001"), turn("", ask("save_reminder", "r1", **REMIND)), turn("Збережено.")
     )
 
-    run_dir = run_tasks(tasks, setup(model), tmp_path / "tasks", STARTED)
+    run_dir = await run_tasks(tasks, setup(model), tmp_path / "tasks", STARTED)
 
     assert run_dir == tmp_path / "tasks" / RUN_STAMP
     assert sorted(path.name for path in run_dir.iterdir()) == sorted(
@@ -405,12 +415,12 @@ def test_a_finished_run_is_a_folder_with_results_summary_traces_and_outbox(
     assert len(reminders(run_dir / OUTBOX_NAME, "t02")) == 1
 
 
-def test_the_summary_names_the_run_its_metrics_and_each_tasks_failures(
+async def test_the_summary_names_the_run_its_metrics_and_each_tasks_failures(
     setup: Setup, tmp_path: Path
 ) -> None:
     tasks = (task(), task(Checks(answer_has=(("own_009",),)), id="t02"))
 
-    run_dir = run_tasks(tasks, setup(FakeModel(turn("own_001"))), tmp_path / "tasks", STARTED)
+    run_dir = await run_tasks(tasks, setup(FakeModel(turn("own_001"))), tmp_path / "tasks", STARTED)
 
     summary = (run_dir / SUMMARY_NAME).read_text(encoding="utf-8")
     assert "haiku-5.5" in summary and "v1" in summary
@@ -418,7 +428,7 @@ def test_the_summary_names_the_run_its_metrics_and_each_tasks_failures(
     assert "the answer has none of: own_009" in summary
 
 
-def test_a_run_that_crashes_keeps_its_partial_folder_and_leaves_no_finished_one(
+async def test_a_run_that_crashes_keeps_its_partial_folder_and_leaves_no_finished_one(
     setup: Setup, tmp_path: Path
 ) -> None:
     def tools(farmer: str) -> tuple[AgentTool, ...]:
@@ -429,7 +439,9 @@ def test_a_run_that_crashes_keeps_its_partial_folder_and_leaves_no_finished_one(
     tasks = (task(), task(id="t02", farmer="farmer_b"))
 
     with pytest.raises(RuntimeError, match="farmer_b"):
-        run_tasks(tasks, setup(FakeModel(turn("own_001")), tools), tmp_path / "tasks", STARTED)
+        await run_tasks(
+            tasks, setup(FakeModel(turn("own_001")), tools), tmp_path / "tasks", STARTED
+        )
 
     partial = tmp_path / "tasks" / f"{RUN_STAMP}.partial"
     assert [r.task_id for r in read_jsonl(partial / RESULTS_NAME, TaskResult)] == ["t01"]
@@ -437,7 +449,7 @@ def test_a_run_that_crashes_keeps_its_partial_folder_and_leaves_no_finished_one(
 
 
 @pytest.mark.parametrize("left", [RUN_STAMP, f"{RUN_STAMP}.partial"])
-def test_a_run_never_overwrites_a_run_of_the_same_second(
+async def test_a_run_never_overwrites_a_run_of_the_same_second(
     setup: Setup, tmp_path: Path, left: str
 ) -> None:
     (tmp_path / "tasks" / left).mkdir(parents=True)
@@ -445,7 +457,7 @@ def test_a_run_never_overwrites_a_run_of_the_same_second(
     model = FakeModel(turn("own_001"))
 
     with pytest.raises(FileExistsError):
-        run_tasks((task(),), setup(model), tmp_path / "tasks", STARTED)
+        await run_tasks((task(),), setup(model), tmp_path / "tasks", STARTED)
 
     assert (tmp_path / "tasks" / left / RESULTS_NAME).read_text(encoding="utf-8") == "kept\n"
     assert model.requests == []  # refused before any paid call

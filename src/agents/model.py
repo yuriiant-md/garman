@@ -6,6 +6,10 @@ with a scripted fake and never pay for a call. `AnthropicChatModel` is the real 
 Unlike the extractor of stage 1, the model is not forced to call a tool (`tool_choice: auto`):
 deciding when to search, when to calculate and when to answer is the agent's job.
 
+The call is async (AsyncAnthropic): the service runs many requests on one event loop, and a sync
+call would stop all of them while it waits. The client keeps a pool of HTTP connections, so the
+caller makes one for the whole process (anthropic_client), closes it at the end and passes it in.
+
 Retries and timeouts of one call are the SDK's own (models.yaml: timeout_s, max_retries). An error
 left after them leaves `call` as a ModelCallError (src/llm/calls.py), never as the SDK's own class,
 which stays behind as its cause: the graph stops the run with `error` and keeps the trace (#42).
@@ -87,19 +91,25 @@ class ToolingArgs(TypedDict, total=False):
 
 
 class ChatModel(Protocol):
-    def call(
+    async def call(
         self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
     ) -> ModelTurn: ...
 
 
-class AnthropicChatModel:
-    def __init__(self, config: AnthropicConfig, client: anthropic.Anthropic | None = None) -> None:
-        self.config = config
-        self._client = client or anthropic.Anthropic(
-            timeout=config.timeout_s, max_retries=config.max_retries
-        )
+def anthropic_client(config: AnthropicConfig) -> anthropic.AsyncAnthropic:
+    """The client with the timeout and retries of models.yaml: one for the whole process.
 
-    def call(
+    It holds a pool of connections: open it with `async with`, so the pool is closed in time.
+    """
+    return anthropic.AsyncAnthropic(timeout=config.timeout_s, max_retries=config.max_retries)
+
+
+class AnthropicChatModel:
+    def __init__(self, config: AnthropicConfig, client: anthropic.AsyncAnthropic) -> None:
+        self.config = config
+        self.client = client  # required: a client made here would leave its pool unclosed
+
+    async def call(
         self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
     ) -> ModelTurn:
         effort: OutputArgs = (
@@ -111,7 +121,7 @@ class AnthropicChatModel:
             tooling = {"tools": tools, "tool_choice": {"type": "auto"}}
         started = time.perf_counter()
         try:
-            response = self._client.messages.create(
+            response = await self.client.messages.create(
                 model=self.config.model,
                 max_tokens=self.config.max_tokens,
                 system=system,

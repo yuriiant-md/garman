@@ -27,8 +27,13 @@ quotes stay in the trace, not in every later call.
 A profile or feedback that cannot be read (a broken row, a file locked past the wait, a folder
 that cannot be made) is logged and the question is answered without it: a farmer asking about a
 contract should not wait for a repair of the memory.
+
+ask() and confirm() are async, like the agent: the profile and the corrections are SQLite reads,
+so they run in a worker thread, off the service's event loop. record_feedback() stays a plain
+call, one SQLite write: an async caller runs it in a thread too.
 """
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -69,7 +74,7 @@ class Memory:
     now: Callable[[], datetime] = field(default=lambda: datetime.now().astimezone())
 
 
-def ask(
+async def ask(
     agent: Agent,
     memory: Memory,
     dialogue: Dialogue,
@@ -77,18 +82,18 @@ def ask(
     trace_file: Path | None = None,
 ) -> tuple[Trace, Dialogue]:
     """One question of the conversation: its trace, and the dialogue to give the next one."""
-    compacted, summary = memory.summarizer.compact(dialogue)
-    trace = agent.run(
+    compacted, summary = await memory.summarizer.compact(dialogue)
+    trace = await agent.run(
         question,
         trace_file,
         history=compacted.messages(),
-        context=context(_facts(memory), _corrections(memory)),
+        context=await asyncio.to_thread(_memory_context, memory),
         summary=summary,
     )
     return trace, _after(trace, compacted)
 
 
-def confirm(
+async def confirm(
     agent: Agent,
     dialogue: Dialogue,
     waiting: Trace,
@@ -97,7 +102,7 @@ def confirm(
     trace_file: Path | None = None,
 ) -> tuple[Trace, Dialogue]:
     """The farmer's answer to the question `waiting` asked; `dialogue` is what ask() returned."""
-    trace = agent.resume(waiting.thread_id, approved=approved, trace_file=trace_file)
+    trace = await agent.resume(waiting.thread_id, approved=approved, trace_file=trace_file)
     return trace, _after(trace, dialogue)
 
 
@@ -152,6 +157,11 @@ def _corrected(corrections: Sequence[Feedback]) -> str | None:
 def _quoted(text: str) -> str:
     """The farmer's text for inside «»: a « or » of theirs cannot close the quote."""
     return text.replace("«", '"').replace("»", '"')
+
+
+def _memory_context(memory: Memory) -> str | None:
+    """The profile and the corrections as the request's context: SQLite reads, for a thread."""
+    return context(_facts(memory), _corrections(memory))
 
 
 def _facts(memory: Memory) -> tuple[Fact, ...]:

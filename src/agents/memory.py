@@ -110,7 +110,7 @@ class Summarizer:
     prices: tuple[float, float]  # USD per 1M input and output tokens, from models.yaml
     memory: MemoryConfig
 
-    def compact(self, dialogue: Dialogue) -> tuple[Dialogue, SummaryCall | None]:
+    async def compact(self, dialogue: Dialogue) -> tuple[Dialogue, SummaryCall | None]:
         """The dialogue within the cap, and the summary call it took (None: none was needed)."""
         if dialogue.tokens <= self.memory.history_max_tokens:
             return dialogue, None
@@ -118,7 +118,7 @@ class Summarizer:
         folded = dialogue.turns[: len(dialogue.turns) - kept]
         call = SummaryCall(prompt_version=self.prompt_version, folded_turns=len(folded))
         try:
-            turn = self.model.call(
+            turn = await self.model.call(
                 system=self.prompt,
                 messages=[{"role": "user", "content": _transcript(dialogue.summary, folded)}],
                 tools=[],

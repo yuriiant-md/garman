@@ -1,0 +1,250 @@
+"""What the service opens once and every request shares, and the dependencies that give it (#49).
+
+The lifespan opens, for the whole process: one client of the API (its pool of connections),
+the MCP servers `contracts` and `calculators` of each farmer, the corpus search (bge-m3, the
+reranker, Qdrant), and an agent with its memory for each farmer. A farmer is served with both a
+folder of contracts (data/raw/farmers/, scripts/setup_farmers.py) and a playbook
+(configs/playbooks/, which the calculators need to start); a folder without one is skipped, with a
+warning: farmer_b of the stage 3 tasks is only "another farmer". Each farmer's agent holds the
+runs waiting for that farmer's yes (graph.py), so a thread of one farmer is unknown to another's.
+
+A request gets it all through get_service(), which the tests replace (dependency_overrides) with
+a service of fake models and tools: no network, no paid call.
+
+Two things the async agent (#48) asks of the service:
+- a sized pool of worker threads: a local tool over its timeout is abandoned, not killed, and
+  its thread holds a slot until it ends (graph.py). WORKER_THREADS leaves room for those;
+- the MCP servers close only after the last request: uvicorn finishes the open requests before
+  the lifespan ends (make serve sets how long it waits, --timeout-graceful-shutdown).
+
+As in the CLI, the farmer's dialogue is not kept between requests: each question starts a new
+conversation, with the profile and the corrections the farmer gave (data/memory/profile.sqlite).
+"""
+
+import asyncio
+import logging
+import os
+import re
+from collections.abc import AsyncIterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from types import MappingProxyType
+from typing import cast
+
+from fastapi import FastAPI, HTTPException, Request, status
+
+from scripts.chunk_rag import CHUNKS_PATH
+from scripts.index_rag import QDRANT_URL, STRUCTURAL_COLLECTION, reachable_client
+from src.agents.conversation import Memory
+from src.agents.corpus_tool import search_corpus_tool
+from src.agents.faults import FaultPlan
+from src.agents.feedback import FeedbackStore
+from src.agents.graph import Agent
+from src.agents.limits import AgentConfig, load_agent_config
+from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
+from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
+from src.agents.model import AnthropicChatModel, ChatModel, anthropic_client
+from src.agents.profile import PROFILE_PATH, ProfileStore
+from src.agents.profile_tool import profile_tools
+from src.agents.reminder_tool import save_reminder_tool
+from src.agents.reminders import OUTBOX_DIR, ReminderStore
+from src.agents.tools import AgentTool
+from src.documents.masking import IDENTITY_NAME, FarmerIdentity, load_identity
+from src.extraction.anthropic_extractor import AnthropicConfig
+from src.extraction.prompts import Prompt, load_prompt
+from src.extraction.run import RUN_STAMP_FORMAT, load_anthropic_config, load_prices
+from src.rag.answer_config import load_answer_config
+from src.rag.chunking import Chunk
+from src.rag.context import ContextSettings, Search
+from src.rag.documents import read_jsonl
+from src.rag.embedding import bge_m3
+from src.rag.index import index_stamp
+from src.rag.search import Searcher, bge_reranker
+from src.servers.calculators_server import PLAYBOOKS_DIR_ENV
+from src.servers.contract_access import ID_PATTERN, ContractShelf
+from src.servers.contracts_server import CONTRACTS_DIR_ENV, DEFAULT_CONTRACTS_DIR
+from src.tools.playbook import PLAYBOOKS_DIR
+
+AGENT_PROMPT_PATH = Path("prompts/agent_v5.md")  # the prompt of the stage 3 runs
+TRACES_DIR = Path("data/traces")  # the farmers' questions: never in git
+WORKER_THREADS = 32  # the local tools, the SQLite reads, and room for abandoned tool calls
+FARMER_FOLDER = re.compile(ID_PATTERN)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class FarmerDesk:
+    """What serves one farmer: the agent with its tools, the memory, the details to unmask."""
+
+    agent: Agent
+    memory: Memory
+    identity: FarmerIdentity
+
+
+@dataclass(frozen=True)
+class Service:
+    desks: Mapping[str, FarmerDesk]
+    trace_file: Path | None = None  # where each request's trace is appended
+
+    def desk(self, farmer: str) -> FarmerDesk:
+        """The farmer's desk; an unknown farmer is the request's fault: 422."""
+        if farmer not in self.desks:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "unknown farmer")
+        return self.desks[farmer]
+
+
+def get_service(request: Request) -> Service:
+    """The service the lifespan opened; the tests override this dependency."""
+    return cast(Service, request.app.state.service)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What the service reads before anything starts: a broken file stops it here."""
+
+    config: AgentConfig
+    model: AnthropicConfig
+    prices: tuple[float, float]
+    prompt: Prompt
+    summary_prompt: Prompt
+    context: ContextSettings  # of configs/answer.yaml: what search_corpus packs
+    chunks: tuple[Chunk, ...]
+    contracts_root: Path
+    playbooks: Path  # configs/playbooks/: a farmer without one is not served
+    qdrant_url: str
+
+
+def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
+    config = load_agent_config()
+    return Settings(
+        config=config,
+        model=load_anthropic_config(section=config.model),
+        prices=load_prices(section=config.model),
+        prompt=load_prompt(AGENT_PROMPT_PATH),
+        summary_prompt=load_prompt(SUMMARY_PROMPT_PATH),
+        context=load_answer_config().context,
+        chunks=read_jsonl(CHUNKS_PATH, Chunk),
+        contracts_root=Path(environ.get(CONTRACTS_DIR_ENV, str(DEFAULT_CONTRACTS_DIR))),
+        playbooks=Path(environ.get(PLAYBOOKS_DIR_ENV, str(PLAYBOOKS_DIR))),
+        qdrant_url=environ.get("QDRANT_URL", QDRANT_URL),
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=WORKER_THREADS, thread_name_prefix="garman")
+    )
+    settings = load_settings()
+    async with AsyncExitStack() as stack:
+        search = open_search(stack, settings)
+        app.state.service = await open_service(stack, settings, search)
+        logger.info("serving farmers: %s", ", ".join(app.state.service.desks))
+        yield
+
+
+def open_search(stack: AsyncExitStack, settings: Settings) -> Search:
+    """The stage 2 search, as the agent's CLI opens it, its Qdrant client closed with `stack`;
+    no Qdrant or a stale index stops the start, so the service never answers without its
+    corpus."""
+    client = reachable_client(settings.qdrant_url)
+    if client is None:
+        raise RuntimeError(f"Qdrant is not reachable at {settings.qdrant_url}")
+    stack.callback(client.close)
+    embedder = bge_m3()
+    stamp = index_stamp(settings.chunks, embedder)
+    return Searcher(client, STRUCTURAL_COLLECTION, embedder, stamp, bge_reranker())
+
+
+def farmers_in(root: Path, playbooks: Path) -> tuple[str, ...]:
+    """The farmers with a folder in `root` and a playbook in `playbooks`, sorted."""
+    folders = sorted(path.name for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    named = [name for name in folders if FARMER_FOLDER.fullmatch(name)]
+    farmers = tuple(name for name in named if (playbooks / f"{name}.yaml").is_file())
+    if skipped := sorted(set(named) - set(farmers)):
+        logger.warning("not served, no playbook in %s: %s", playbooks, ", ".join(skipped))
+    if not farmers:
+        raise RuntimeError(f"no farmers in {root} with a playbook: run scripts/setup_farmers.py")
+    return farmers
+
+
+async def open_service(stack: AsyncExitStack, settings: Settings, search: Search) -> Service:
+    """Every farmer's MCP servers and one client of the API, closed when `stack` is."""
+    farmers = farmers_in(settings.contracts_root, settings.playbooks)
+    extra_env = {CONTRACTS_DIR_ENV: str(settings.contracts_root.resolve())}
+    connections = {
+        farmer: await stack.enter_async_context(
+            McpConnection(
+                garman_servers(farmer, extra_env=extra_env),
+                call_timeout_s=settings.config.limits.tool_timeout_s,
+            )
+        )
+        for farmer in farmers
+    }
+    client = await stack.enter_async_context(anthropic_client(settings.model))
+    model = AnthropicChatModel(settings.model, client=client)
+    shared = Shared(
+        settings=settings,
+        model=model,
+        system=system_prompt(settings.prompt.text, connections[farmers[0]].instructions),
+        summarizer=Summarizer(
+            model=model,
+            prompt=settings.summary_prompt.text,
+            prompt_version=settings.summary_prompt.version,
+            prices=settings.prices,
+            memory=settings.config.memory,
+        ),
+        corpus=search_corpus_tool(search, settings.context),
+        faults=FaultPlan.from_env(),
+    )
+    desks = {farmer: farmer_desk(farmer, connections[farmer].tools, shared) for farmer in farmers}
+    started = datetime.now().strftime(RUN_STAMP_FORMAT)
+    return Service(desks=MappingProxyType(desks), trace_file=TRACES_DIR / f"{started}.jsonl")
+
+
+@dataclass(frozen=True)
+class Shared:
+    """What every farmer's agent shares: the model, the prompt, the corpus search."""
+
+    settings: Settings
+    model: ChatModel
+    system: str  # the agent prompt with what the MCP servers ask of a client
+    summarizer: Summarizer
+    corpus: AgentTool
+    faults: FaultPlan  # FAULTS in the environment: the fault drills of stage 3
+
+
+def farmer_desk(farmer: str, server_tools: tuple[AgentTool, ...], shared: Shared) -> FarmerDesk:
+    settings = shared.settings
+    memory_config = settings.config.memory
+    profile = ProfileStore(PROFILE_PATH, farmer, memory_config.fact_ttl_days)
+    memory = Memory(
+        summarizer=shared.summarizer,
+        profile=profile,
+        feedback=FeedbackStore(
+            PROFILE_PATH,
+            farmer,
+            memory_config.feedback.ttl_days,
+            memory_config.feedback.max_corrections,
+        ),
+    )
+    reminders = save_reminder_tool(
+        ReminderStore(OUTBOX_DIR, farmer), ContractShelf(settings.contracts_root, farmer)
+    )
+    agent = Agent(
+        model=shared.model,
+        tools=(*server_tools, shared.corpus, reminders, *profile_tools(profile)),
+        system=shared.system,
+        limits=settings.config.limits,
+        prices=settings.prices,
+        model_name=settings.config.model,
+        prompt_version=settings.prompt.version,
+        retry=settings.config.retries,
+        faults=shared.faults,
+    )
+    identity = load_identity(settings.contracts_root / farmer / IDENTITY_NAME)
+    return FarmerDesk(agent=agent, memory=memory, identity=identity)

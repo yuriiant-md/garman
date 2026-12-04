@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from src.agents.events import EventSink
 from src.agents.feedback import BrokenFeedback, Feedback, FeedbackStore, Rating
 from src.agents.graph import PARTIAL_HEADERS, Agent
 from src.agents.limits import StopReason
@@ -80,8 +81,12 @@ async def ask(
     dialogue: Dialogue,
     question: str,
     trace_file: Path | None = None,
+    on_event: EventSink | None = None,
 ) -> tuple[Trace, Dialogue]:
-    """One question of the conversation: its trace, and the dialogue to give the next one."""
+    """One question of the conversation: its trace, and the dialogue to give the next one.
+
+    `on_event` gets what the agent tells as it goes (events.py); the summary call is not told.
+    """
     compacted, summary = await memory.summarizer.compact(dialogue)
     trace = await agent.run(
         question,
@@ -89,6 +94,7 @@ async def ask(
         history=compacted.messages(),
         context=await asyncio.to_thread(_memory_context, memory),
         summary=summary,
+        on_event=on_event,
     )
     return trace, _after(trace, compacted)
 
@@ -100,9 +106,12 @@ async def confirm(
     *,
     approved: bool,
     trace_file: Path | None = None,
+    on_event: EventSink | None = None,
 ) -> tuple[Trace, Dialogue]:
     """The farmer's answer to the question `waiting` asked; `dialogue` is what ask() returned."""
-    trace = await agent.resume(waiting.thread_id, approved=approved, trace_file=trace_file)
+    trace = await agent.resume(
+        waiting.thread_id, approved=approved, trace_file=trace_file, on_event=on_event
+    )
     return trace, _after(trace, dialogue)
 
 

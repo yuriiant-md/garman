@@ -16,6 +16,8 @@ data/raw/
 # reminders the agent saves for a farmer (stage 3): a farmer's own data
 data/outbox/
 data/memory/
+# the service's traces (stage 4): the farmers' questions
+data/traces/
 
 # The author's local work plan (PLAN, PLAN_SHORT, PROJECT_MAP, retro): kept out of the public repo
 docs/

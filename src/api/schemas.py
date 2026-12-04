@@ -1,0 +1,87 @@
+"""What the service takes and gives: Pydantic models, so a bad request is a 422, never a 500.
+
+The farmer is named in the request for now; #50 takes them from the API key instead. A question
+has a length cap: the model is paid by the token, and a page of text is not a question.
+
+The answers carry the farmer's text (the farmer's own details back in place of their tags,
+conversation.farmer_text) and what the run cost; the trace with every step stays on the server.
+"""
+
+from typing import Annotated, Self
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+
+from src.agents.limits import StopReason
+from src.agents.trace import PendingAction, Trace
+from src.servers.contract_access import ID_PATTERN
+
+MAX_QUESTION_CHARS = 2000
+THREAD_ID_PATTERN = r"[0-9a-f]{32}"  # graph.Agent.run: uuid4().hex
+
+FarmerId = Annotated[str, StringConstraints(pattern=rf"^{ID_PATTERN}$")]
+Question = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUESTION_CHARS)
+]
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    farmer: FarmerId
+    question: Question
+
+
+class ConfirmRequest(BaseModel):
+    """The farmer's yes or no to the actions an answer awaits; only a true bool is an answer."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    farmer: FarmerId
+    thread_id: Annotated[str, StringConstraints(pattern=rf"^{THREAD_ID_PATTERN}$")]
+    approved: StrictBool
+
+
+class AskResponse(BaseModel):
+    """One request's end: an answer, a partial answer, or the actions awaiting the farmer."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: str
+    thread_id: str  # for /confirm when `awaiting` is not empty
+    stop_reason: StopReason
+    answer: str | None  # None while the request awaits the farmer
+    awaiting: tuple[PendingAction, ...]
+    steps: int = Field(ge=0)
+    cost_usd: float = Field(ge=0)
+    latency_s: float = Field(ge=0)
+
+    @classmethod
+    def of(cls, trace: Trace, answer: str | None) -> Self:
+        return cls(
+            request_id=trace.request_id,
+            thread_id=trace.thread_id,
+            stop_reason=trace.stop_reason,
+            answer=answer,
+            awaiting=trace.awaiting,
+            steps=trace.usage.steps,
+            cost_usd=trace.usage.cost_usd,
+            latency_s=trace.latency_s,
+        )
+
+
+class TokenOut(BaseModel):
+    """A `token` event: the text as the farmer reads it, of the model call `step`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    step: int = Field(ge=1)
+    text: str
+
+
+class ErrorOut(BaseModel):
+    """An `error` event, or the body of a 500: what the farmer may read. The details go to the
+    log only: an exception's text may quote a key, a path or a contract."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    message: str = "Сервіс не зміг відповісти. Спробуйте ще раз за хвилину."

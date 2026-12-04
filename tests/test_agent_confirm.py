@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import JsonValue
 
+from src.agents.events import AgentEvent, StepEvent, TokenEvent
 from src.agents.graph import DECLINED, Agent, NothingToConfirm
 from src.agents.limits import Limits, StopReason
 from src.agents.reminder_tool import save_reminder_tool
@@ -447,3 +448,23 @@ def test_a_trace_awaits_a_confirmation_only_when_it_stopped_for_one() -> None:
         )
     with pytest.raises(ValueError, match="awaiting"):
         Trace.model_validate({**fields, "stop_reason": StopReason.AWAITING_CONFIRMATION})
+
+
+# --- what the run tells as it goes (#49)
+
+
+async def test_the_continuation_tells_only_its_own_steps(reminder_tool: AgentTool) -> None:
+    agent = make_agent(asks_to_remind(remind()), reminder_tool)
+    asked: list[AgentEvent] = []
+    waiting = await agent.run("Нагадай про оплату 15 грудня", on_event=asked.append)
+    after: list[AgentEvent] = []
+
+    await agent.resume(waiting.thread_id, approved=True, on_event=after.append)
+
+    assert [e for e in asked if isinstance(e, StepEvent)] == [
+        StepEvent(step=1, tools=("save_reminder",))
+    ]
+    assert "".join(e.text for e in after if isinstance(e, TokenEvent)) == (
+        "Готово: нагадаю 15 грудня."
+    )
+    assert [e for e in after if isinstance(e, StepEvent)] == [StepEvent(step=2)]

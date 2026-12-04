@@ -12,9 +12,16 @@ import pytest
 from anthropic.types import MessageParam, ToolParam
 from pydantic import BaseModel, Field
 
+from src.agents.events import AgentEvent, StepEvent, TokenEvent
 from src.agents.graph import Agent
 from src.agents.limits import Limits, StopReason
-from src.agents.model import AnthropicChatModel, ChatModel, MalformedReply, ModelTurn
+from src.agents.model import (
+    AnthropicChatModel,
+    ChatModel,
+    MalformedReply,
+    ModelTurn,
+    TextSink,
+)
 from src.agents.tools import AgentTool, Tool, ToolArgs, ToolDescription
 from src.agents.trace import SummaryCall, Trace
 from src.extraction.anthropic_extractor import AnthropicConfig
@@ -389,10 +396,15 @@ class SlowModel(FakeModel):
         self.delay_s = delay_s
 
     async def call(
-        self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
     ) -> ModelTurn:
         await asyncio.sleep(self.delay_s)
-        return await super().call(system=system, messages=messages, tools=tools)
+        return await super().call(system=system, messages=messages, tools=tools, on_text=on_text)
 
 
 async def test_two_runs_at_once_wait_side_by_side_not_one_after_the_other() -> None:
@@ -563,3 +575,63 @@ async def test_a_run_appends_its_trace_to_the_file(tmp_path: Path) -> None:
 
     assert read_jsonl(path, Trace) == (first, second)
     assert first.request_id != second.request_id
+
+
+# --- what the run tells as it goes (#49)
+
+
+def told(events: Sequence[AgentEvent]) -> list[tuple[str, int, str]]:
+    """Each step's text joined, then its step event: the chunks' split is the model's own."""
+    shown: list[tuple[str, int, str]] = []
+    for event in events:
+        if isinstance(event, TokenEvent) and shown and shown[-1][:2] == ("token", event.step):
+            shown[-1] = ("token", event.step, shown[-1][2] + event.text)
+        elif isinstance(event, TokenEvent):
+            shown.append(("token", event.step, event.text))
+        else:
+            shown.append(("step", event.step, ",".join(event.tools)))
+    return shown
+
+
+async def test_a_run_tells_the_text_of_each_step_as_it_comes_then_the_step() -> None:
+    model = FakeModel(turn("Шукаю.", ask(query="оплата")), turn("Через 5 днів."))
+    events: list[AgentEvent] = []
+
+    trace = await make_agent(model).run("Коли мені заплатять?", on_event=events.append)
+
+    assert told(events) == [
+        ("token", 1, "Шукаю."),
+        ("step", 1, "search_corpus"),
+        ("token", 2, "Через 5 днів."),
+        ("step", 2, ""),
+    ]
+    assert len([e for e in events if isinstance(e, TokenEvent)]) == 4  # streamed, in chunks
+    assert trace.answer == "Через 5 днів."
+
+
+async def test_a_step_without_text_tells_only_the_step() -> None:
+    model = FakeModel(turn("", ask(query="оплата")), turn("ok"))
+    events: list[AgentEvent] = []
+
+    await make_agent(model).run("Коли мені заплатять?", on_event=events.append)
+
+    assert events[0] == StepEvent(step=1, tools=("search_corpus",))
+
+
+async def test_a_run_without_a_sink_streams_nothing_and_answers_the_same() -> None:
+    events: list[AgentEvent] = []
+    streamed = await make_agent(FakeModel(turn("ok"))).run("питання", on_event=events.append)
+
+    plain = await make_agent(FakeModel(turn("ok"))).run("питання")
+
+    assert (plain.answer, plain.usage) == (streamed.answer, streamed.usage)
+
+
+async def test_a_failed_model_call_tells_no_step() -> None:
+    error = ModelCallError(CallKind.STATUS, "overloaded", 529)
+    events: list[AgentEvent] = []
+
+    trace = await make_agent(FakeModel(error)).run("питання", on_event=events.append)
+
+    assert trace.stop_reason == StopReason.ERROR
+    assert events == []

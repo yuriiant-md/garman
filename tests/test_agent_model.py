@@ -1,6 +1,9 @@
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Self
 
 import anthropic
 import httpx2
@@ -50,19 +53,67 @@ def reply(*content: Block, stop_reason: str = "end_turn") -> SimpleNamespace:
     )
 
 
+class FakeStream:
+    """messages.stream(): the text events of `chunks`, then the reply; `gate` holds it after the
+    first chunk, as a slow model would, and `closed` says the HTTP stream was let go."""
+
+    def __init__(self, outcome: object, chunks: tuple[str, ...], gate: asyncio.Event | None):
+        self._outcome = outcome
+        self._chunks = chunks
+        self._gate = gate
+        self.closed = False
+
+    async def __aenter__(self) -> Self:
+        if isinstance(self._outcome, Exception) and not self._chunks:
+            raise self._outcome  # refused before any text: a bad key, the API busy
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.closed = True
+
+    def __aiter__(self) -> AsyncIterator[SimpleNamespace]:
+        return self._events()
+
+    async def _events(self) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(type="thinking", thinking="")  # not text: never reaches the sink
+        for number, chunk in enumerate(self._chunks):
+            yield SimpleNamespace(type="text", text=chunk)
+            if number == 0 and self._gate is not None:
+                await self._gate.wait()
+        if isinstance(self._outcome, Exception):
+            raise self._outcome  # broken mid-stream: an overloaded error after some text
+
+    async def get_final_message(self) -> object:
+        return self._outcome
+
+
 class FakeClient:
     """Answers every call with one outcome and keeps the requests."""
 
-    def __init__(self, outcome: object) -> None:
+    def __init__(
+        self,
+        outcome: object,
+        chunks: tuple[str, ...] = (),
+        gate: asyncio.Event | None = None,
+    ) -> None:
         self.calls: list[dict[str, object]] = []
-        self.messages = SimpleNamespace(create=self._create)
+        self.streams: list[FakeStream] = []
+        self.messages = SimpleNamespace(create=self._create, stream=self._stream)
         self._outcome = outcome
+        self._chunks = chunks
+        self._gate = gate
 
     async def _create(self, **kwargs: object) -> object:
         self.calls.append(kwargs)
         if isinstance(self._outcome, Exception):
             raise self._outcome
         return self._outcome
+
+    def _stream(self, **kwargs: object) -> FakeStream:
+        self.calls.append(kwargs)
+        stream = FakeStream(self._outcome, self._chunks, self._gate)
+        self.streams.append(stream)
+        return stream
 
 
 async def call(
@@ -188,6 +239,80 @@ async def test_a_missing_stop_reason_is_named_unknown_not_none() -> None:
     turn, _ = await call(SimpleNamespace(**{**vars(reply(SAY)), "stop_reason": None}))
 
     assert turn.finish == "unknown"
+
+
+# --- the stream: text for the farmer as the model writes it
+
+
+async def streamed(
+    client: FakeClient, chunks: list[str], tools: tuple[object, ...] = (SEARCH_TOOL,)
+) -> ModelTurn:
+    model = AnthropicChatModel(CONFIG, client=client)  # type: ignore[arg-type]
+    return await model.call(
+        system="Ти помічник фермера.",
+        messages=QUESTION,  # type: ignore[arg-type]
+        tools=list(tools),  # type: ignore[arg-type]
+        on_text=chunks.append,
+    )
+
+
+async def test_with_a_text_sink_the_text_goes_to_it_chunk_by_chunk_as_it_comes() -> None:
+    client = FakeClient(reply(THINKING, SAY), chunks=("Шукаю ", "строк ", "оплати."))
+    chunks: list[str] = []
+
+    turn = await streamed(client, chunks)
+
+    assert chunks == ["Шукаю ", "строк ", "оплати."]  # the thinking event is not text
+    assert turn.text == "Шукаю строк оплати."
+    assert client.streams[0].closed
+
+
+async def test_a_streamed_call_sends_the_same_request_and_makes_the_same_turn() -> None:
+    outcome = reply(THINKING, SAY, SEARCH, stop_reason="tool_use")
+    plain, plain_client = await call(outcome)
+    stream_client = FakeClient(outcome, chunks=("Шукаю строк оплати.",))
+
+    turn = await streamed(stream_client, [])
+
+    assert stream_client.calls == plain_client.calls
+    assert replace(turn, latency_s=0) == replace(plain, latency_s=0)
+
+
+async def test_without_a_text_sink_the_call_is_not_streamed() -> None:
+    # the CLI runs of stage 3 keep the call they were measured with
+    _, client = await call(reply(SAY))
+
+    assert client.streams == []
+
+
+@pytest.mark.parametrize("chunks", [(), ("Шукаю ",)], ids=["before any text", "mid-stream"])
+async def test_a_stream_that_fails_reaches_the_caller_as_a_model_call_error(
+    chunks: tuple[str, ...],
+) -> None:
+    error = status_error(anthropic.InternalServerError, 529)
+    client = FakeClient(error, chunks=chunks)
+
+    with pytest.raises(ModelCallError) as raised:
+        await streamed(client, [])
+
+    assert raised.value.__cause__ is error
+
+
+async def test_a_cancelled_call_lets_the_stream_go() -> None:
+    # the farmer gone: the service cancels the request, and the HTTP stream must not stay open
+    gate = asyncio.Event()  # never set: the model stalls after its first chunk
+    client = FakeClient(reply(SAY), chunks=("Шукаю ", "строк"), gate=gate)
+    chunks: list[str] = []
+    call_task = asyncio.create_task(streamed(client, chunks))
+    async with asyncio.timeout(1):  # a call that never streams fails here, it does not hang
+        while not chunks:
+            await asyncio.sleep(0.01)
+
+    call_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call_task
+
+    assert client.streams[0].closed
 
 
 def status_error(cls: type[anthropic.APIStatusError], code: int) -> anthropic.APIStatusError:

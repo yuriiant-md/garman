@@ -13,17 +13,24 @@ caller makes one for the whole process (anthropic_client), closes it at the end 
 Retries and timeouts of one call are the SDK's own (models.yaml: timeout_s, max_retries). An error
 left after them leaves `call` as a ModelCallError (src/llm/calls.py), never as the SDK's own class,
 which stays behind as its cause: the graph stops the run with `error` and keeps the trace (#42).
+
+Given `on_text`, the call is streamed (messages.stream): the service shows the farmer the answer
+as the model writes it, and a cancelled call closes the stream, so the model stops writing for a
+farmer who has gone. Without it the call is one messages.create, as the CLI runs of stage 3 were
+measured with. Both make the same ModelTurn from the same request.
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypedDict, cast
+from typing import NotRequired, Protocol, TypedDict, cast
 
 import anthropic
 from anthropic.types import (
     ContentBlockParam,
+    Message,
     MessageParam,
+    OutputConfigParam,
     ToolChoiceAutoParam,
     ToolParam,
     ToolResultBlockParam,
@@ -90,9 +97,29 @@ class ToolingArgs(TypedDict, total=False):
     tool_choice: ToolChoiceAutoParam
 
 
+class RequestArgs(TypedDict):
+    """One request, sent as it is by messages.create or messages.stream."""
+
+    model: str
+    max_tokens: int
+    system: str
+    messages: Sequence[MessageParam]
+    tools: NotRequired[Sequence[ToolParam]]
+    tool_choice: NotRequired[ToolChoiceAutoParam]
+    output_config: NotRequired[OutputConfigParam]
+
+
+type TextSink = Callable[[str], None]  # takes the reply's text as it comes, chunk by chunk
+
+
 class ChatModel(Protocol):
     async def call(
-        self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
     ) -> ModelTurn: ...
 
 
@@ -110,7 +137,12 @@ class AnthropicChatModel:
         self.client = client  # required: a client made here would leave its pool unclosed
 
     async def call(
-        self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
     ) -> ModelTurn:
         effort: OutputArgs = (
             {"output_config": {"effort": self.config.effort}} if self.config.effort else {}
@@ -119,41 +151,59 @@ class AnthropicChatModel:
         tooling: ToolingArgs = {}
         if tools:
             tooling = {"tools": tools, "tool_choice": {"type": "auto"}}
+        request: RequestArgs = {
+            "model": self.config.model,
+            "max_tokens": self.config.max_tokens,
+            "system": system,
+            "messages": messages,
+            **tooling,
+            **effort,
+        }
         started = time.perf_counter()
         try:
-            response = await self.client.messages.create(
-                model=self.config.model,
-                max_tokens=self.config.max_tokens,
-                system=system,
-                messages=messages,
-                **tooling,
-                **effort,
-            )
+            if on_text is None:
+                response = await self.client.messages.create(**request)
+            else:
+                response = await self._streamed(request, on_text)
         except anthropic.APIError as error:
             raise translate(error) from error
-        return ModelTurn(
-            text="".join(block.text for block in response.content if block.type == "text"),
-            tool_requests=tuple(
-                _tool_request(block) for block in response.content if block.type == "tool_use"
+        return _turn(response, latency_s=time.perf_counter() - started)
+
+    async def _streamed(self, request: RequestArgs, on_text: TextSink) -> Message:
+        """The same request, its text given to `on_text` as it comes. A cancelled call leaves
+        the `async with`, which closes the HTTP stream: the model stops writing for no one."""
+        async with self.client.messages.stream(**request) as stream:
+            async for event in stream:
+                if event.type == "text":
+                    on_text(event.text)
+            return await stream.get_final_message()
+
+
+def _turn(response: Message, *, latency_s: float) -> ModelTurn:
+    """The reply as the graph needs it, streamed or not."""
+    return ModelTurn(
+        text="".join(block.text for block in response.content if block.type == "text"),
+        tool_requests=tuple(
+            _tool_request(block) for block in response.content if block.type == "tool_use"
+        ),
+        input_tokens=response.usage.input_tokens,
+        output_tokens=response.usage.output_tokens,
+        latency_s=latency_s,
+        finish=response.stop_reason or "unknown",
+        # every block as plain JSON, unchanged: thinking must go back with its signature, and
+        # the graph's checkpoint keeps JSON as it is but refuses an SDK object it does not know
+        assistant_message={
+            "role": "assistant",
+            # the same fields as the SDK's *BlockParam: a response block dumped as a request one
+            "content": cast(
+                list[ContentBlockParam],
+                [
+                    block.model_dump(mode="json", exclude_none=True)
+                    for block in response.content
+                ],
             ),
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            latency_s=time.perf_counter() - started,
-            finish=response.stop_reason or "unknown",
-            # every block as plain JSON, unchanged: thinking must go back with its signature, and
-            # the graph's checkpoint keeps JSON as it is but refuses an SDK object it does not know
-            assistant_message={
-                "role": "assistant",
-                # the same fields as the SDK's *BlockParam: a response block dumped as a request one
-                "content": cast(
-                    list[ContentBlockParam],
-                    [
-                        block.model_dump(mode="json", exclude_none=True)
-                        for block in response.content
-                    ],
-                ),
-            },
-        )
+        },
+    )
 
 
 def _tool_request(block: anthropic.types.ToolUseBlock) -> ToolRequest:

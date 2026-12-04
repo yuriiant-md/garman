@@ -46,6 +46,11 @@ background. That is safe for read-only tools; a tool with a side effect has an i
 so the model asking again finds the first write (reminders.py). A thread that never finishes
 also keeps the process from exiting, since Python joins worker threads at exit: real tools must
 have their own timeouts (HTTP, Qdrant) shorter than tool_timeout_s.
+
+A run may be watched (#49): run() and resume() given `on_event` tell the model's text as it comes
+and each step as it ends (events.py). The sink reaches the nodes as the invocation's context
+(RunContext, LangGraph's context_schema), not the state: it is one request's, and a checkpoint
+never keeps it. Without a sink the model call is not streamed, and the run is as before.
 """
 
 import asyncio
@@ -66,9 +71,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import JsonValue
 
+from src.agents.events import EventSink, StepEvent, TokenEvent
 from src.agents.faults import (
     NO_FAULTS,
     FaultPlan,
@@ -83,6 +90,7 @@ from src.agents.model import (
     ChatModel,
     MalformedReply,
     ModelTurn,
+    TextSink,
     ToolRequest,
     failure_text,
     is_transient,
@@ -157,6 +165,14 @@ class AgentState(TypedDict):
     summary: SummaryCall | None  # made before the request; on every line of its thread
 
 
+@dataclass(frozen=True)
+class RunContext:
+    """What one invocation of the graph is given beside its state, and never checkpointed:
+    where the run tells what it does (events.py), or None when no one listens."""
+
+    on_event: EventSink | None = None
+
+
 def new_checkpointer() -> InMemorySaver:
     """Where a run waits for the farmer; loads back only the agent's own types."""
     allowed = [(cls.__module__, cls.__name__) for cls in CHECKPOINT_TYPES]
@@ -199,20 +215,30 @@ class Agent:
         history: Sequence[MessageParam] = (),
         context: str | None = None,
         summary: SummaryCall | None = None,
+        on_event: EventSink | None = None,
     ) -> Trace:
         """Answer one question, or stop to ask the farmer (then resume); append the trace.
 
         A conversation (conversation.py) gives the dialogue so far as `history`, the farmer's
         profile as `context` after the system prompt, and the summary call made before this
-        request; a single question gives none of them.
+        request; a single question gives none of them. `on_event` gets the model's text as it
+        comes and each step as it ends (events.py); without it no call is streamed.
         """
         state = self._initial_state(question, history, context, summary)
-        return await self._invoke(uuid4().hex, state, trace_file)
+        return await self._invoke(uuid4().hex, state, trace_file, on_event)
 
     async def resume(
-        self, thread_id: str, *, approved: bool, trace_file: Path | None = None
+        self,
+        thread_id: str,
+        *,
+        approved: bool,
+        trace_file: Path | None = None,
+        on_event: EventSink | None = None,
     ) -> Trace:
-        """Go on with a run that waits for the farmer; `approved` is the farmer's own answer."""
+        """Go on with a run that waits for the farmer; `approved` is the farmer's own answer.
+
+        `on_event` gets only what the run does from here on, as in run().
+        """
         if not isinstance(approved, bool):  # "ні" is a true string: only a real bool is an answer
             raise TypeError(f"approved must be a bool, not {type(approved).__name__}")
         async with self.resume_lock:
@@ -226,13 +252,19 @@ class Agent:
                 "shown": [action.call_id for action in question["actions"]],
                 "paused_s": max(0.0, self.clock() - question["asked_s"]),
             }
-            return await self._invoke(thread_id, Command(resume=answer), trace_file)
+            return await self._invoke(thread_id, Command(resume=answer), trace_file, on_event)
 
     async def _invoke(
-        self, thread_id: str, given: AgentState | Command[str], trace_file: Path | None
+        self,
+        thread_id: str,
+        given: AgentState | Command[str],
+        trace_file: Path | None,
+        on_event: EventSink | None,
     ) -> Trace:
         started_at = datetime.now().astimezone()
-        state = await self._graph().ainvoke(given, self._config(thread_id))
+        state = await self._graph().ainvoke(
+            given, self._config(thread_id), context=RunContext(on_event)
+        )
         waiting = state.get("__interrupt__", ())
         awaiting = tuple(waiting[0].value["actions"]) if waiting else ()
         trace = Trace(
@@ -287,8 +319,8 @@ class Agent:
             "summary": summary,
         }
 
-    def _graph(self) -> CompiledStateGraph:
-        builder = StateGraph(AgentState)
+    def _graph(self) -> CompiledStateGraph[AgentState, RunContext, AgentState, AgentState]:
+        builder = StateGraph(AgentState, context_schema=RunContext)
         builder.add_node("check", self._check)
         builder.add_node("model", self._call_model)
         builder.add_node("confirm", self._confirm)
@@ -309,17 +341,22 @@ class Agent:
         reason = stop_reason(state["usage"], self.limits, elapsed_s=elapsed_s)
         return {} if reason is None else {"stop_reason": reason}
 
-    async def _call_model(self, state: AgentState) -> Update:
+    async def _call_model(self, state: AgentState, runtime: Runtime[RunContext]) -> Update:
+        on_event = runtime.context.on_event if runtime.context else None
+        step = state["usage"].steps + 1
         try:
             turn = await self.model.call(
                 system=state["system"],
                 messages=state["messages"],
                 tools=[tool.spec for tool in self.tools],
+                on_text=_text_sink(on_event, step),
             )
         except (ModelCallError, MalformedReply) as error:
             if not is_transient(error):
                 raise  # the request itself is wrong: a bug to fix, not a farmer's problem
             return {"stop_reason": StopReason.ERROR, "error": failure_text(error)}
+        if on_event is not None:
+            on_event(StepEvent(step=step, tools=tuple(r.name for r in turn.tool_requests)))
         return self._after_turn(state, turn)
 
     def _after_turn(self, state: AgentState, turn: ModelTurn) -> Update:
@@ -548,6 +585,14 @@ def _cut(error: str) -> str:
     if len(error) <= MAX_ERROR_CHARS:
         return error
     return error[: MAX_ERROR_CHARS - len(CUT_MARK)] + CUT_MARK
+
+
+def _text_sink(on_event: EventSink | None, step: int) -> TextSink | None:
+    """The model's text as token events of `step`; None, so the call is not streamed, when no
+    one listens."""
+    if on_event is None:
+        return None
+    return lambda text: on_event(TokenEvent(step=step, text=text))
 
 
 def _after_check(state: AgentState) -> Literal["model", "finish"]:

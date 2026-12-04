@@ -1,5 +1,5 @@
-# Commands of stage 1 (install … metrics), 2 (qdrant … ask) and 3 (farmers, agent, agent-demo);
-# see README.md.
+# Commands of stage 1 (install … metrics), 2 (qdrant … ask), 3 (farmers, agent, agent-demo) and
+# 4 (serve); see README.md.
 ENV_FILE := $(if $(wildcard .env),--env-file .env,)
 # Print each line at once even when the output goes through a pipe (`make run | tee run.log`).
 export PYTHONUNBUFFERED := 1
@@ -8,7 +8,7 @@ KEEP_AWAKE := $(if $(shell command -v caffeinate),caffeinate -i,)
 QDRANT_READY_URL := http://127.0.0.1:6333/readyz
 QDRANT_WAIT_TRIES := 30
 
-.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo
+.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo serve
 
 install:
 	uv sync
@@ -76,3 +76,11 @@ agent-demo: qdrant
 	uv run python -m scripts.setup_farmers --only $(DEMO_FARMER)
 	$(KEEP_AWAKE) uv run python -m scripts.index_rag
 	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.run_agent_tasks --ids $(DEMO_TASKS)
+
+# Stage 4: the agent as a service, http://127.0.0.1:8000/docs. Each question is paid, as in
+# make agent. On a stop, uvicorn finishes the open requests (up to GRACE_S) before the farmers'
+# MCP servers close.
+GRACE_S := 30
+serve: qdrant farmers
+	$(KEEP_AWAKE) uv run python -m scripts.index_rag
+	uv run $(ENV_FILE) uvicorn src.api.app:app --timeout-graceful-shutdown $(GRACE_S)

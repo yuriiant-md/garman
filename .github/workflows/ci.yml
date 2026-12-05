@@ -1,4 +1,6 @@
-# Checks of every push and PR: tests, types and the free evals of the stage 2 answers.
+# Checks of every push and PR: tests, types, the free evals of the stage 2 answers, and the
+# service's image builds. The tests reach no network (tests/conftest.py refuses it); the only
+# server they talk to is a Redis service container on this runner (tests/test_redis_live.py).
 # The paid LLM judge runs only by hand (Actions → CI → Run workflow) and needs the
 # ANTHROPIC_API_KEY secret (Settings → Secrets and variables → Actions).
 name: CI
@@ -24,6 +26,18 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      redis:
+        image: redis:8.2.3-alpine  # as in compose.yaml
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      GARMAN_TEST_REDIS_URL: redis://127.0.0.1:6379/15
     steps:
       # actions pinned to a commit: a tag can be moved, a hash cannot
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -42,6 +56,24 @@ jobs:
         run: uv run python -m scripts.score_answers
       - name: Judge calibration (agreement_min of configs/judge.yaml)
         run: uv run python -m scripts.calibrate_judge
+
+  # The image of compose.yaml builds from a clean checkout: a broken Dockerfile, a file the
+  # image needs but .dockerignore leaves out, or a lock that does not install fails here.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the service's image
+        run: docker build --tag garman:ci .
+      - name: The app imports, and farmer_c's folder lays out inside it (as compose's setup)
+        run: >-
+          docker run --rm garman:ci sh -c
+          "python -c 'import src.api.app, scripts.index_rag'
+          && python -m scripts.render_contracts
+          && python -m scripts.setup_farmers --only farmer_c"
 
   judge:
     if: github.event_name == 'workflow_dispatch'

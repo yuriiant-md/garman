@@ -144,7 +144,7 @@ All take a run folder as an argument (`results/stage2/answers/2026-11-10T10-08-1
 
 ### Requirements
 
-- Everything from stage 1, plus [Docker](https://docs.docker.com/get-docker/) running: Qdrant keeps the search index (`docker-compose.yml`).
+- Everything from stage 1, plus [Docker](https://docs.docker.com/get-docker/) running: Qdrant keeps the search index (`compose.yaml`).
 - About 3 GB of disk for the models: bge-m3 (2.3 GB) and the reranker (0.57 GB) download into `~/.cache/fastembed` on the first run.
 - An Anthropic API key in `.env` only for new answers (`make answers`, `make ask`); `make rag` needs no key.
 - The repository holds the corpus after ingestion (`data/rag/documents.jsonl`, `chunks.jsonl`, `manifest.jsonl`), so the commands below start from it. Ingestion from scratch also needs `data/raw/`, which is not in git: the author's own contracts are there (see "Separate commands").
@@ -244,7 +244,7 @@ The full report, with recall by question kind and the rank of every question —
 
 What the numbers say. Reranking gives the best R@1 and MRR, but plain vector search is one question behind at R@1 and 66 times faster. With 15 questions one question is 0.07, so a difference of one or two questions is not claimed as an advantage. Hybrid alone is below vector here: vector already finds every `exact` question first, so BM25 has nothing to add, and on `plain` questions it pulls up chunks that repeat the question's words ("Що таке пеня?" drops the definition from 3rd to 6th). Structural chunks beat fixed windows at R@5 in every mode (by MRR, hybrid is even: 0.69 and 0.70). A contract question keeps its clause in the top 5 when laws and decisions are allowed, but loses the first place to decisions that quote similar clauses of other contracts, so a question about a contract searches only that contract.
 
-**Decisions made in Е2.4.** The embedder is bge-m3 through fastembed (point 3), so the same model runs locally and in CI. Qdrant runs locally in Docker (`docker-compose.yml`); the tests and CI use the in-memory Qdrant, so CI needs no Qdrant service. Every evaluation run goes to a new folder named by its start time, as in stage 1.
+**Decisions made in Е2.4.** The embedder is bge-m3 through fastembed (point 3), so the same model runs locally and in CI. Qdrant runs locally in Docker (`compose.yaml`); the tests and CI use the in-memory Qdrant, so CI needs no Qdrant service. Every evaluation run goes to a new folder named by its start time, as in stage 1.
 
 **Known limits and what is left to do:**
 
@@ -537,9 +537,32 @@ What is never kept, and why:
 
 The cache only saves money: when Redis fails, a read is a miss and a write is skipped, with the error in the log. The limits fail the other way: without Redis a request is a 503, since nothing could be counted.
 
+## The service in Docker (stage 4)
+
+On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):
+
+```bash
+docker compose up --build    # or: make up
+```
+
+`compose.yaml` starts four services, each when what it needs is healthy:
+
+| Service | What it does |
+| --- | --- |
+| `qdrant` | the stage 2 search index; healthy when `/readyz` answers |
+| `redis` | the limits and the answer cache; healthy when `PING` answers |
+| `setup` | runs once and ends: `farmer_c`'s synthetic contracts to PDF, their folder for the MCP server, the index (rebuilt only when stale) |
+| `api` | the service, `http://127.0.0.1:8000/docs`; starts after `setup` has ended well |
+
+The first start downloads the models (2.7 GB) and builds the index, which takes minutes; the next ones reuse both from their volumes and take seconds. In Docker the service serves only `farmer_c`, the farmer a fresh clone has; `make serve` on this machine serves every farmer in `data/raw/farmers/`. The ports are open only to this machine.
+
+The image (`Dockerfile`) builds in two stages: the builder installs exactly `uv.lock` into `.venv`, the dependencies before the code, so a change of the code does not reinstall them; the image keeps that `.venv` and the code, without uv, and runs as a user that is not root. `.dockerignore` keeps `.env`, `data/raw/` and the farmers' memory out of it. The farmers' contracts, memory, reminders and traces, and the models, live in volumes: `docker compose down` keeps them, `docker compose down -v` deletes them.
+
 ## CI
 
 GitHub Actions (`.github/workflows/ci.yml`) checks every push and pull request, free and with no key: `uv sync --locked` (exactly the versions of `uv.lock`), `pytest`, `mypy`, the rules on the newest run of the answers (`score_answers`, thresholds of `configs/eval.yaml`) and the calibration of the judge (`calibrate_judge`, agreement ≥ 80%). A threshold that is not met fails the run. The tests need neither Qdrant nor the models: Qdrant runs in memory, the embedder and the reranker are replaced by fakes.
+
+The tests reach no network: `tests/conftest.py` makes any connection or name lookup off this machine an error, so a test that would quietly call the API or download a model fails at once, on a laptop as in CI. The one server they talk to is Redis: CI starts it as a service container, and `tests/test_redis_live.py` checks the limits and the cache on it (`make test-redis` does the same locally; without `GARMAN_TEST_REDIS_URL` these tests are skipped). A second job builds the service's image from the clean checkout, so a broken `Dockerfile` fails CI too.
 
 The paid judge runs only by hand: Actions → CI → Run workflow (the `limit` field judges only the first N questions). It needs the `ANTHROPIC_API_KEY` secret in Settings → Secrets and variables → Actions; its `judge.md` and `judge.jsonl` (`judge_sample.*` with `limit`) are kept as the run's artifact. For now this job fails: faithful is 85% against 90%, for the errors of the answers above.
 
@@ -567,9 +590,11 @@ The actions are pinned to a commit hash (a tag can be moved), the checkout keeps
 ### Folders and files
 
 ```
-Makefile                   make install / test / run / smoke / metrics (stage 1), qdrant / rag / answers / ask (stage 2), farmers / agent / agent-demo (stage 3)
-.github/workflows/ci.yml   CI: tests, mypy, rules and judge calibration on every push; the paid judge by hand
-docker-compose.yml         Qdrant for the stage 2 search (docker compose up -d qdrant)
+Makefile                   make install / test / run / smoke / metrics (stage 1), qdrant / rag / answers / ask (stage 2), farmers / agent / agent-demo (stage 3), redis / serve / up / api-key / test-redis (stage 4)
+.github/workflows/ci.yml   CI: tests (offline, and Redis as a service container), mypy, rules and judge calibration on every push, the service's image; the paid judge by hand
+compose.yaml               Qdrant, Redis, the setup and the service (docker compose up --build); Qdrant alone for stage 2 (docker compose up -d qdrant)
+Dockerfile                 the service's image: exactly uv.lock, the code last, not root
+.dockerignore              what never goes into the image: .env, data/raw/, the farmers' memory, the tests
 .env.example               the API keys, which stage needs which; copy to .env
 main.py                    stage 1 in one command: the whole matrix, then the metrics table
 REPORT.md                  the report of the three stages, in Ukrainian, stage 3 first

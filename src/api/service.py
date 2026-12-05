@@ -23,6 +23,10 @@ Two things the async agent (#48) asks of the service:
 
 As in the CLI, the farmer's dialogue is not kept between requests: each question starts a new
 conversation, with the profile and the corrections the farmer gave (data/memory/profile.sqlite).
+
+The agent has a fallback (#52, configs/agent.yaml `fallback`): a second model on the same client,
+so on the same pool of connections, with its own timeout and retries from models.yaml.
+MODEL_FAULTS takes models down for the drill (faults.py), as FAULTS does tools.
 """
 
 import asyncio
@@ -38,6 +42,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
+import anthropic
 from fastapi import FastAPI, HTTPException, Request, status
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -46,13 +51,13 @@ from scripts.chunk_rag import CHUNKS_PATH
 from scripts.index_rag import QDRANT_URL, STRUCTURAL_COLLECTION, reachable_client
 from src.agents.conversation import Memory
 from src.agents.corpus_tool import search_corpus_tool
-from src.agents.faults import FaultPlan
+from src.agents.faults import FaultPlan, model_fault_plan
 from src.agents.feedback import FeedbackStore
 from src.agents.graph import Agent
 from src.agents.limits import AgentConfig, load_agent_config
 from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
 from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
-from src.agents.model import AnthropicChatModel, ChatModel, anthropic_client
+from src.agents.model import AnthropicChatModel, ChatModel, ModelChoice, anthropic_client
 from src.agents.profile import PROFILE_PATH, ProfileStore
 from src.agents.profile_tool import profile_tools
 from src.agents.reminder_tool import save_reminder_tool
@@ -63,7 +68,13 @@ from src.api.keys import ApiKeys, load_keys
 from src.documents.masking import IDENTITY_NAME, FarmerIdentity, load_identity
 from src.extraction.anthropic_extractor import AnthropicConfig
 from src.extraction.prompts import Prompt, load_prompt
-from src.extraction.run import RUN_STAMP_FORMAT, load_anthropic_config, load_prices
+from src.extraction.run import (
+    ANTHROPIC,
+    RUN_STAMP_FORMAT,
+    load_anthropic_config,
+    load_prices,
+    model_provider,
+)
 from src.rag.answer_config import load_answer_config
 from src.rag.chunking import Chunk
 from src.rag.context import ContextSettings, Search
@@ -129,12 +140,23 @@ def get_service(request: Request) -> Service:
 
 
 @dataclass(frozen=True)
+class FallbackSettings:
+    """The fallback model as models.yaml and configs/agent.yaml give it (#52)."""
+
+    name: str  # its models.yaml section
+    model: AnthropicConfig
+    prices: tuple[float, float]
+    max_cost_usd: float
+
+
+@dataclass(frozen=True)
 class Settings:
     """What the service reads before anything starts: a broken file stops it here."""
 
     config: AgentConfig
     model: AnthropicConfig
     prices: tuple[float, float]
+    fallback: FallbackSettings | None
     prompt: Prompt
     summary_prompt: Prompt
     context: ContextSettings  # of configs/answer.yaml: what search_corpus packs
@@ -154,6 +176,7 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         config=config,
         model=load_anthropic_config(section=config.model),
         prices=load_prices(section=config.model),
+        fallback=load_fallback(config),
         prompt=load_prompt(AGENT_PROMPT_PATH),
         summary_prompt=load_prompt(SUMMARY_PROMPT_PATH),
         context=load_answer_config().context,
@@ -166,6 +189,35 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         keys=load_keys(environ),
         redis_url=environ.get("REDIS_URL") or REDIS_URL,  # REDIS_URL= of .env.example is empty
     )
+
+
+def load_fallback(config: AgentConfig) -> FallbackSettings | None:
+    """The fallback of configs/agent.yaml; one the service's client cannot call stops the start."""
+    if config.fallback is None:
+        return None
+    section = config.fallback.model
+    if model_provider(section) != ANTHROPIC:
+        raise ValueError(f"fallback {section!r}: the service calls only {ANTHROPIC} models")
+    return FallbackSettings(
+        name=section,
+        model=load_anthropic_config(section=section),
+        prices=load_prices(section=section),
+        max_cost_usd=config.fallback.max_cost_usd,
+    )
+
+
+def fallback_models(
+    fallback: FallbackSettings | None, client: anthropic.AsyncAnthropic
+) -> tuple[ModelChoice, ...]:
+    """The fallback on a copy of `client`: the same pool of connections, closed with it, and
+    the fallback's own timeout and retries."""
+    if fallback is None:
+        return ()
+    own = client.with_options(
+        timeout=fallback.model.timeout_s, max_retries=fallback.model.max_retries
+    )
+    model = AnthropicChatModel(fallback.model, client=own)
+    return (ModelChoice(fallback.name, model, fallback.prices, fallback.max_cost_usd),)
 
 
 @asynccontextmanager
@@ -251,6 +303,8 @@ async def open_service(
         ),
         corpus=search_corpus_tool(search, settings.context),
         faults=FaultPlan.from_env(),
+        fallbacks=fallback_models(settings.fallback, client),
+        model_faults=model_fault_plan(),
     )
     desks = {farmer: farmer_desk(farmer, connections[farmer].tools, shared) for farmer in farmers}
     started = datetime.now().strftime(RUN_STAMP_FORMAT)
@@ -273,6 +327,8 @@ class Shared:
     summarizer: Summarizer
     corpus: AgentTool
     faults: FaultPlan  # FAULTS in the environment: the fault drills of stage 3
+    fallbacks: tuple[ModelChoice, ...]  # the models that take over when the main one is down
+    model_faults: FaultPlan  # MODEL_FAULTS in the environment: the drill of #52
 
 
 def farmer_desk(farmer: str, server_tools: tuple[AgentTool, ...], shared: Shared) -> FarmerDesk:
@@ -302,6 +358,8 @@ def farmer_desk(farmer: str, server_tools: tuple[AgentTool, ...], shared: Shared
         prompt_version=settings.prompt.version,
         retry=settings.config.retries,
         faults=shared.faults,
+        fallbacks=shared.fallbacks,
+        model_faults=shared.model_faults,
         waiting=settings.service.waiting,
     )
     folder = settings.contracts_root / farmer

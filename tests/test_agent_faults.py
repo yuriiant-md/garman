@@ -13,6 +13,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 
 from src.agents.faults import (
     FAULTS_ENV,
+    MODEL_FAULTS_ENV,
     NO_FAULTS,
     FaultKind,
     FaultPlan,
@@ -20,7 +21,9 @@ from src.agents.faults import (
     RetryPolicy,
     ToolUnavailable,
     drift,
+    injected_model_error,
     is_transient,
+    model_fault_plan,
     run_guarded,
 )
 from src.agents.graph import Agent
@@ -113,6 +116,32 @@ def test_no_env_flag_means_no_faults() -> None:
 def test_an_unknown_fault_stops_the_start_and_names_the_known_ones() -> None:
     with pytest.raises(ValueError, match="unknown fault '500'.*timeout, 429, 503, schema"):
         FaultPlan.from_env({FAULTS_ENV: "429,500"})
+
+
+def test_model_faults_are_read_from_their_own_variable_one_per_model() -> None:
+    environ = {MODEL_FAULTS_ENV: "503, timeout", FAULTS_ENV: "429"}
+
+    assert model_fault_plan(environ).kinds == (FaultKind.UNAVAILABLE, FaultKind.TIMEOUT)
+    assert model_fault_plan({}).kinds == ()
+
+
+def test_a_schema_fault_is_no_fault_of_a_model_and_stops_the_start() -> None:
+    with pytest.raises(ValueError, match=f"{MODEL_FAULTS_ENV}.*schema"):
+        model_fault_plan({MODEL_FAULTS_ENV: "503,schema"})
+
+
+@pytest.mark.parametrize(
+    ("kind", "status_code"),
+    [(FaultKind.TIMEOUT, None), (FaultKind.RATE_LIMIT, 429), (FaultKind.UNAVAILABLE, 503)],
+)
+def test_an_injected_model_fault_is_a_transient_model_call_error(
+    kind: FaultKind, status_code: int | None
+) -> None:
+    error = injected_model_error(kind)
+
+    assert error.transient
+    assert error.status_code == status_code
+    assert "injected" in str(error)
 
 
 def test_the_plan_gives_the_fault_of_each_attempt_then_none() -> None:

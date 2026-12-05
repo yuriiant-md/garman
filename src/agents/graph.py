@@ -32,10 +32,21 @@ call or try another way. Every call goes through faults.run_guarded, which injec
 FAULTS, retries a tool without a side effect on a transient error, and checks the answer by the
 tool's output schema; the trace keeps the attempts of each call. A tool's error is cut to
 MAX_ERROR_CHARS: a stack of text must not fill the model's context.
-A model's failure ends the run: an API error left after the SDK's retries, a malformed reply,
-or any stop but end_turn and tool_use (refusal, max_tokens, a full context window, ...).
-An API error that means the request itself is wrong (bad key, bad request) is raised, as in
-stages 1 and 2.
+A model that is down (#52): an API error left after the SDK's retries (timeout, 429, 5xx, a lost
+connection) hands the step to the next model of the chain, the fallback (`fallbacks`), which
+makes the same step again, at its own prices and under its own cost limit. The run stays on the
+fallback to its end: the main model would need its own thinking back in the dialogue, which the
+fallback does not write; the fallback reads the dialogue without the main model's thinking
+(model.without_thinking). The trace names the model of each step, and on the step that fell back
+why (`fallback_from`). A fallback that refuses the request (404, 400) is down too: the farmer's
+request is not a bug there, the main model took it. No fallback is called once the request is
+past request_timeout_s, as a main model that timed out on every retry leaves it. Every model of
+the chain down ends the run as `unavailable`, with what the tools found so far; MODEL_FAULTS
+(faults.py) takes models down on demand, without calling them.
+Any other failure of the model ends the run as `error`, with no fallback: a malformed reply, or
+any stop but end_turn and tool_use (refusal, max_tokens, a full context window, ...), which
+another model is no cure for. An API error that means the request itself is wrong (bad key, bad
+request) is raised, as in stages 1 and 2.
 
 The agent is async: the service runs every request on one event loop, so the graph runs with
 ainvoke, the model call is awaited, and nothing in a node may block. The tool calls of one turn
@@ -75,7 +86,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import JsonValue
 
-from src.agents.events import EventSink, StepEvent, TokenEvent
+from src.agents.events import EventSink, FallbackEvent, StepEvent, TokenEvent
 from src.agents.faults import (
     NO_FAULTS,
     FaultPlan,
@@ -83,18 +94,20 @@ from src.agents.faults import (
     RetryPolicy,
     Sleep,
     ToolUnavailable,
+    injected_model_error,
     run_guarded,
 )
 from src.agents.limits import Limits, StopReason, Usage, Waiting, stop_reason
 from src.agents.model import (
     ChatModel,
     MalformedReply,
+    ModelChoice,
     ModelTurn,
     TextSink,
     ToolRequest,
     failure_text,
-    is_transient,
     tool_results_message,
+    without_thinking,
 )
 from src.agents.tools import AgentTool, InvalidArguments, SchemaMismatch, ToolRefused
 from src.agents.trace import (
@@ -120,6 +133,7 @@ PARTIAL_HEADERS = {
     StopReason.BUDGET: "Зупинився: вичерпано бюджет запиту.",
     StopReason.TIMEOUT: "Зупинився: запит триває задовго.",
     StopReason.ERROR: "Зупинився: модель зараз недоступна.",
+    StopReason.UNAVAILABLE: "Зупинився: модель зараз недоступна.",
 }
 DECLINED = (
     "Фермер не підтвердив цю дію: нічого не зроблено. Не повторюй виклик, доки фермер сам не "
@@ -163,6 +177,7 @@ class AgentState(TypedDict):
     answer: str | None
     error: str | None
     summary: SummaryCall | None  # made before the request; on every line of its thread
+    model_level: int  # the model of the chain thinking now: 0 the agent's own, then fallbacks
 
 
 @dataclass(frozen=True)
@@ -191,6 +206,9 @@ class Agent:
     clock: Callable[[], float] = field(default=time.monotonic)
     retry: RetryPolicy = RetryPolicy()  # configs/agent.yaml `retries`
     faults: FaultPlan = NO_FAULTS  # FaultPlan.from_env() when FAULTS is set
+    # the models that take over, in order, when the one before is down (#52)
+    fallbacks: tuple[ModelChoice, ...] = ()
+    model_faults: FaultPlan = NO_FAULTS  # faults.model_fault_plan(): one per model of the chain
     sleep: Sleep = field(default=asyncio.sleep)  # between retries; tests pass one that counts
     # where a run waits for the farmer's answer; shared by run() and resume() of this agent
     checkpointer: BaseCheckpointSaver[str] = field(default_factory=new_checkpointer)
@@ -287,6 +305,7 @@ class Agent:
             answer=None if awaiting else state["answer"],
             error=state["error"],
             faults=self.faults.kinds,
+            model_faults=self.model_faults.kinds,
             awaiting=awaiting,
             paused_s=state["paused_s"],
             latency_s=self.clock() - state["started_s"] - state["paused_s"],
@@ -362,6 +381,7 @@ class Agent:
             "answer": None,
             "error": None,
             "summary": summary,
+            "model_level": 0,
         }
 
     def _graph(self) -> CompiledStateGraph[AgentState, RunContext, AgentState, AgentState]:
@@ -382,31 +402,85 @@ class Agent:
     # --- nodes: each returns only the keys it changes, as new objects
 
     async def _check(self, state: AgentState) -> Update:
-        elapsed_s = self.clock() - state["started_s"] - state["paused_s"]
-        reason = stop_reason(state["usage"], self.limits, elapsed_s=elapsed_s)
+        limits = self._limits_at(state["model_level"])
+        reason = stop_reason(state["usage"], limits, elapsed_s=self._elapsed_s(state))
         return {} if reason is None else {"stop_reason": reason}
+
+    def _elapsed_s(self, state: AgentState) -> float:
+        """The request's time so far, the farmer's pauses left out."""
+        return self.clock() - state["started_s"] - state["paused_s"]
 
     async def _call_model(self, state: AgentState, runtime: Runtime[RunContext]) -> Update:
         on_event = runtime.context.on_event if runtime.context else None
         step = state["usage"].steps + 1
-        try:
-            turn = await self.model.call(
-                system=state["system"],
-                messages=state["messages"],
-                tools=[tool.spec for tool in self.tools],
-                on_text=_text_sink(on_event, step),
-            )
-        except (ModelCallError, MalformedReply) as error:
-            if not is_transient(error):
-                raise  # the request itself is wrong: a bug to fix, not a farmer's problem
-            return {"stop_reason": StopReason.ERROR, "error": failure_text(error)}
-        if on_event is not None:
-            on_event(StepEvent(step=step, tools=tuple(r.name for r in turn.tool_requests)))
-        return self._after_turn(state, turn)
+        chain = self._chain
+        down: ModelCallError | None = None  # the failure of the model before this one
+        for level in range(state["model_level"], len(chain)):
+            # a model down after its retries may have used up the request's time: no fallback
+            if down is not None and self._elapsed_s(state) >= self.limits.request_timeout_s:
+                break
+            if down is not None:
+                self._hand_over(chain[level].name, down, step, on_event)
+            try:
+                turn = await self._ask(level, state, _text_sink(on_event, step))
+            except MalformedReply as error:  # another model is no cure for a broken reply
+                return {"stop_reason": StopReason.ERROR, "error": failure_text(error)}
+            except ModelCallError as error:
+                if not error.transient and level == 0:
+                    raise  # the request itself is wrong: a bug to fix, not a farmer's problem
+                if not error.transient:  # the fallback, when the main model is down already
+                    logger.error("fallback %s refused: %s", chain[level].name, failure_text(error))
+                down = error
+                continue
+            if on_event is not None:
+                on_event(StepEvent(step=step, tools=tuple(r.name for r in turn.tool_requests)))
+            after = self._after_turn(state, turn, chain[level], failure_text(down) if down is not None else None)
+            return {**after, "model_level": level}
+        if down is None:
+            raise AssertionError("unreachable: the chain always holds the agent's own model")
+        return {"stop_reason": StopReason.UNAVAILABLE, "error": failure_text(down)}
 
-    def _after_turn(self, state: AgentState, turn: ModelTurn) -> Update:
+    @staticmethod
+    def _hand_over(
+        name: str, down: ModelCallError, step: int, on_event: EventSink | None
+    ) -> None:
+        """Tell the log, and a watching client, that the model `name` makes the step again."""
+        logger.warning("model down, %s takes over: %s", name, failure_text(down))
+        if on_event is not None:
+            on_event(FallbackEvent(step=step, model=name))
+
+    async def _ask(self, level: int, state: AgentState, on_text: TextSink | None) -> ModelTurn:
+        """One call of the chain's model number `level`; a fault of MODEL_FAULTS fails it before
+        it is called."""
+        if (fault := self.model_faults.at(level + 1)) is not None:
+            raise injected_model_error(fault)
+        messages = state["messages"] if level == 0 else without_thinking(state["messages"])
+        return await self._chain[level].model.call(
+            system=state["system"],
+            messages=messages,
+            tools=[tool.spec for tool in self.tools],
+            on_text=on_text,
+        )
+
+    @property
+    def _chain(self) -> tuple[ModelChoice, ...]:
+        """The agent's own model, then its fallbacks: what the steps of a run may be made by."""
+        return (ModelChoice(self.model_name, self.model, self.prices), *self.fallbacks)
+
+    def _limits_at(self, level: int) -> Limits:
+        """The limits while the chain's model number `level` thinks: its own cost limit, if any."""
+        own = self._chain[level].max_cost_usd
+        return self.limits if own is None else self.limits.model_copy(update={"max_cost_usd": own})
+
+    def _after_turn(
+        self,
+        state: AgentState,
+        turn: ModelTurn,
+        choice: ModelChoice,
+        fallback_from: str | None = None,
+    ) -> Update:
         usage = state["usage"].add_call(
-            input_tokens=turn.input_tokens, output_tokens=turn.output_tokens, prices=self.prices
+            input_tokens=turn.input_tokens, output_tokens=turn.output_tokens, prices=choice.prices
         )
         step = TraceStep(
             step=usage.steps,
@@ -415,6 +489,8 @@ class Agent:
             cost_usd=usage.cost_usd - state["usage"].cost_usd,
             latency_s=turn.latency_s,
             text=turn.text,
+            model=choice.name,
+            fallback_from=fallback_from,
         )
         update: Update = {
             "usage": usage,

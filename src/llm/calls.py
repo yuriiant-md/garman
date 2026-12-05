@@ -16,7 +16,10 @@ Errors (review of 12.11, G-005 and G-011):
   API refuses as wrong (400, 401) means the fix itself is wrong, and is raised, with the paid
   reply in its `paid`, so its tokens can still be counted;
 - the SDK's exception classes never leave this module: the caller catches ModelCallError and asks
-  it whether the farmer can be told (transient) or it is a bug to raise.
+  it whether the farmer can be told (transient) or it is a bug to raise;
+- an error event in the middle of a stream (the API overloaded after it took the request) comes
+  from the SDK with the response's status, a 200: `translate` gives it the status its error type
+  stands for (overloaded_error → 529), so it is transient as the same error before the stream (#52).
 
 Four copies of this loop live on in stages 1 and 2 (anthropic_extractor.py,
 openrouter_extractor.py, answerer.py, judge.py): the report numbers rest on them, so they move
@@ -35,6 +38,20 @@ from anthropic.types import MessageParam
 from src.extraction.retry import is_retryable
 
 NO_FIX_STOP_REASONS = frozenset({"refusal", "max_tokens"})  # asking again meets the same
+HTTP_ERROR = 400  # a status below it came with a reply that started well
+INTERNAL_ERROR = 500
+# The error types of the API (an error event of a stream names only its type), as their statuses
+STREAM_ERROR_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": INTERNAL_ERROR,
+    "timeout_error": 504,
+    "overloaded_error": 529,
+}
 
 
 class CallKind(StrEnum):
@@ -90,8 +107,19 @@ def translate(error: anthropic.APIError) -> ModelCallError:
     if isinstance(error, anthropic.APIConnectionError):
         return ModelCallError(CallKind.CONNECTION, str(error))
     if isinstance(error, anthropic.APIStatusError):
-        return ModelCallError(CallKind.STATUS, error.message, error.status_code)
+        status_code = error.status_code
+        if status_code < HTTP_ERROR:  # an error event mid-stream: the response itself was a 200
+            status_code = _status_of_stream_error(error.body)
+        return ModelCallError(CallKind.STATUS, error.message, status_code)
     return ModelCallError(CallKind.RESPONSE, error.message)
+
+
+def _status_of_stream_error(body: object) -> int:
+    """The status an error event of a stream stands for, by its error type. A stream that broke
+    after the API took the request broke on the API's side: an unknown type is a 500."""
+    error = body.get("error") if isinstance(body, dict) else None
+    error_type = error.get("type") if isinstance(error, dict) else None
+    return STREAM_ERROR_STATUS.get(str(error_type), INTERNAL_ERROR)
 
 
 @dataclass(frozen=True)

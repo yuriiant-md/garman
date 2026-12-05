@@ -484,25 +484,38 @@ def test_two_tools_with_one_name_are_refused_when_the_agent_is_built() -> None:
 
 
 @pytest.mark.parametrize(
-    "error, says",
+    "error, says, reason",
     [
         (
             ModelCallError(CallKind.STATUS, "overloaded", 529),
             "ModelCallError (status 529): overloaded",
+            StopReason.UNAVAILABLE,
         ),
-        (ModelCallError(CallKind.TIMEOUT, "Request timed out."), "ModelCallError (timeout)"),
-        (ModelCallError(CallKind.CONNECTION, "Connection error."), "ModelCallError (connection)"),
-        (MalformedReply("tool input is not JSON"), "MalformedReply: tool input is not JSON"),
+        (
+            ModelCallError(CallKind.TIMEOUT, "Request timed out."),
+            "ModelCallError (timeout)",
+            StopReason.UNAVAILABLE,
+        ),
+        (
+            ModelCallError(CallKind.CONNECTION, "Connection error."),
+            "ModelCallError (connection)",
+            StopReason.UNAVAILABLE,
+        ),
+        (
+            MalformedReply("tool input is not JSON"),
+            "MalformedReply: tool input is not JSON",
+            StopReason.ERROR,
+        ),
     ],
 )
-async def test_a_model_failure_left_after_the_sdk_retries_stops_the_run_as_error(
-    error: Exception, says: str
+async def test_a_model_failure_left_after_the_sdk_retries_stops_the_run(
+    error: Exception, says: str, reason: StopReason
 ) -> None:
     model = FakeModel(turn("", ask(query="x")), error)
 
     trace = await make_agent(model).run("?")
 
-    assert trace.stop_reason == StopReason.ERROR
+    assert trace.stop_reason == reason
     assert trace.error is not None and says in trace.error
     assert trace.usage.steps == 1  # the failed call cost nothing
     assert "знайдено: x" in (trace.answer or "")
@@ -530,7 +543,7 @@ async def test_a_timeout_of_the_real_model_reaches_the_trace_as_a_model_call_err
 
     trace = await make_agent(model).run("?")
 
-    assert trace.stop_reason == StopReason.ERROR
+    assert trace.stop_reason == StopReason.UNAVAILABLE
     assert trace.error is not None
     assert trace.error.startswith("ModelCallError (timeout): Request timed out")
 
@@ -633,5 +646,5 @@ async def test_a_failed_model_call_tells_no_step() -> None:
 
     trace = await make_agent(FakeModel(error)).run("питання", on_event=events.append)
 
-    assert trace.stop_reason == StopReason.ERROR
+    assert trace.stop_reason == StopReason.UNAVAILABLE
     assert events == []

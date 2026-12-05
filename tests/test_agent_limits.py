@@ -126,6 +126,44 @@ def test_a_model_missing_from_models_yaml_is_an_error(tmp_path: Path) -> None:
         load_agent_config(path)
 
 
+def test_the_fallback_names_its_model_and_its_own_cost_limit(tmp_path: Path) -> None:
+    text = VALID + "fallback:\n  model: haiku-4.5\n  max_cost_usd: 0.12\n"
+
+    fallback = load_agent_config(write(tmp_path, text)).fallback
+
+    assert fallback is not None
+    assert (fallback.model, fallback.max_cost_usd) == ("haiku-4.5", 0.12)
+
+
+def test_without_a_fallback_section_there_is_none(tmp_path: Path) -> None:
+    assert load_agent_config(write(tmp_path, VALID)).fallback is None
+
+
+def test_the_repository_config_falls_back_to_another_section_of_models_yaml() -> None:
+    config = load_agent_config(AGENT_CONFIG_PATH)
+
+    assert config.fallback is not None
+    assert config.fallback.model in MODELS
+    assert config.fallback.model != config.model
+
+
+@pytest.mark.parametrize(
+    ("fallback", "says"),
+    [
+        ("  model: no-such-model\n  max_cost_usd: 0.12\n", "no-such-model"),
+        ("  model: haiku-5.5\n  max_cost_usd: 0.12\n", "the main model"),
+        ("  model: haiku-4.5\n  max_cost_usd: 0\n", "agent.yaml"),
+        ("  model: haiku-4.5\n", "agent.yaml"),
+    ],
+    ids=["unknown section", "the main model again", "no money", "no limit"],
+)
+def test_a_broken_fallback_is_an_error(tmp_path: Path, fallback: str, says: str) -> None:
+    path = write(tmp_path, f"{VALID}fallback:\n{fallback}")
+
+    with pytest.raises(ValueError, match=says):
+        load_agent_config(path)
+
+
 # --- usage
 
 

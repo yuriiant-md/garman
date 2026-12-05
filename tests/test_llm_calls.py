@@ -185,3 +185,42 @@ def test_an_sdk_error_becomes_ours_with_its_kind_and_whether_to_tell_the_farmer(
 
     assert (ours.kind, ours.transient) == (kind, transient)
     assert type(ours) is ModelCallError
+
+
+def mid_stream_error(body: object) -> anthropic.APIStatusError:
+    """An error event of a stream: the SDK builds it on the response, whose status is 200."""
+    return anthropic.APIStatusError(
+        f"{body}", response=httpx2.Response(200, request=REQUEST), body=body
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_type", "status_code", "transient"),
+    [
+        ("overloaded_error", 529, True),
+        ("api_error", 500, True),
+        ("rate_limit_error", 429, True),
+        ("timeout_error", 504, True),
+        ("invalid_request_error", 400, False),
+        ("some_new_error", 500, True),  # the request was taken: what breaks after is the API's
+    ],
+)
+def test_an_error_mid_stream_gets_the_status_its_type_names(
+    error_type: str, status_code: int, transient: bool
+) -> None:
+    body = {"type": "error", "error": {"type": error_type, "message": "…"}}
+
+    ours = translate(mid_stream_error(body))
+
+    assert (ours.kind, ours.status_code, ours.transient) == (CallKind.STATUS, status_code, transient)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["not json", None, {"type": "error"}, {"error": "overloaded"}, {"error": {"message": "…"}}],
+    ids=["text", "none", "no error", "error not an object", "error without a type"],
+)
+def test_an_error_mid_stream_of_any_other_shape_is_the_apis(body: object) -> None:
+    ours = translate(mid_stream_error(body))
+
+    assert (ours.status_code, ours.transient) == (500, True)

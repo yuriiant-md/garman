@@ -392,7 +392,7 @@ Every tool call of the agent goes through `src/agents/faults.py`, so no tool can
 - **An honest "unavailable".** When the attempts run out, the model reads that the tool is unavailable and that it must say so to the farmer, not answer from memory.
 - **The answer is checked by a schema.** A local tool has a Pydantic model of its output (`search_corpus` → `CorpusHits`), an MCP tool the server's `outputSchema` (checked with `jsonschema`; a tool without one stops the start). An answer off its schema is an error in the trace, never a result with a field silently missing.
 - **The trace** keeps the attempts of each call (`attempts`) and the faults of the run (`faults`). A tool's error is cut to 500 characters.
-- **The model's own failure** is not a tool's: the SDK retries it itself (`models.yaml`), and what is left reaches the agent as `ModelCallError` from `src/llm/calls.py`, never as the SDK's class (`src/agents/model.py`). A timeout, a lost connection, a 429 or 5xx, or a reply the agent cannot act on (`MalformedReply`) stops the run with `stop_reason: error`, and what the tools found so far is the partial answer; the trace's `error` names our class and the kind, e.g. `ModelCallError (timeout): …` or `ModelCallError (status 529): …`. A 400 or 401 means the request itself is wrong: it is raised as a bug. Traces before #42 (02.12.2026) name the SDK's class instead, e.g. `APITimeoutError: …`.
+- **The model's own failure** is not a tool's: the SDK retries it itself (`models.yaml`), and what is left reaches the agent as `ModelCallError` from `src/llm/calls.py`, never as the SDK's class (`src/agents/model.py`). A timeout, a lost connection, a 429 or 5xx stops the run with `stop_reason: unavailable` (`error` before #52, 05.12.2026), a reply the agent cannot act on (`MalformedReply`) with `stop_reason: error`, and what the tools found so far is the partial answer; the trace's `error` names our class and the kind, e.g. `ModelCallError (timeout): …` or `ModelCallError (status 529): …`. A 400 or 401 means the request itself is wrong: it is raised as a bug. Traces before #42 (02.12.2026) name the SDK's class instead, e.g. `APITimeoutError: …`.
 
 `FAULTS` turns faults on: one fault per attempt of every tool call, in order; the attempts after the list are real.
 
@@ -537,6 +537,21 @@ What is never kept, and why:
 
 The cache only saves money: when Redis fails, a read is a miss and a write is skipped, with the error in the log. The limits fail the other way: without Redis a request is a 503, since nothing could be counted.
 
+## The fallback model of the service (stage 4)
+
+When the main model (Haiku 5.5) is still down after the SDK's own retries (a timeout, a lost connection, a 429 or 5xx), the agent makes the same step again on the fallback, Haiku 4.5 (`fallback` in `configs/agent.yaml`, `src/agents/graph.py`), and stays on it to the end of the request: Haiku 5.5 needs its own thinking back in the dialogue, which Haiku 4.5 does not write. Haiku 4.5 reads the dialogue without Haiku 5.5's thinking blocks, is paid at its own prices and runs under its own cost limit (`max_cost_usd: 0.12`): it costs ten times as much, and one of its calls would already pass the main limit of $0.015. The trace names the model of each step (`steps[].model`). A malformed reply, a refusal or `max_tokens` do not fall back: another model is no cure for them.
+
+Every model down is never a 500. `/ask` and `/confirm` answer 503 with `Retry-After` (`unavailable_retry_s` in `configs/service.yaml`, 60 s); a stream, whose 200 is already sent, ends with an `error` event that carries `retry_after_s`. A stream tells a fallback as a `fallback` event (`step`, `model`): the text of that step so far was the failed call's, and the fallback writes it again. Such a run is never cached.
+
+`MODEL_FAULTS` takes models down for a drill, one fault per model of the chain, the main one first; a model with a fault is never called:
+
+```bash
+MODEL_FAULTS=503 make serve        # Haiku 5.5 down: Haiku 4.5 answers
+MODEL_FAULTS=503,503 make serve    # both down: 503 with Retry-After
+```
+
+The faults are `timeout`, `429` and `503`; `schema` is the tools' only (`FAULTS`). Tests: `tests/test_agent_fallback.py`, the 503 cases in `tests/test_api.py`.
+
 ## The service in Docker (stage 4)
 
 On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):
@@ -678,13 +693,13 @@ src/servers/               stage 3 MCP servers, read-only, one farmer each
   calculators_server.py    MCP server calculators: effective_price, penalty_risk, compare_deals
   registry.py              a function becomes a read-only tool with its description from tools/
 src/agents/                stage 3 agent: a LangGraph loop of model and tool calls under limits
-  graph.py                 the loop; a limit stops it with a partial answer, a tool error goes back to the model
+  graph.py                 the loop; a limit stops it with a partial answer, a tool error goes back to the model, a model down falls back
   limits.py                steps, tokens, cost and time per request, from configs/agent.yaml
   model.py                 Claude behind a narrow interface, so tests use a scripted model
   tools.py                 a local tool: tools/<name>.yaml + Pydantic arguments + a function
   mcp_tools.py             the tools of the MCP servers for the agent: one connection per session
   corpus_tool.py           search_corpus: the stage 2 search over laws and decisions, never contracts
-  faults.py                every tool call: FAULTS on demand, retries of safe tools, the output schema
+  faults.py                every tool call: FAULTS on demand, retries of safe tools, the output schema; MODEL_FAULTS
   trace.py                 the trace of one request, one JSONL line
   reminders.py             a farmer's reminders: a JSONL line each, the idempotency key, a file lock
   reminder_tool.py         save_reminder: a reminder of a contract's date, after the farmer's yes

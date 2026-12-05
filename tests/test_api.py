@@ -8,6 +8,7 @@ from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import anthropic
 import anyio
 import anyio.lowlevel
 import fakeredis
@@ -20,9 +21,9 @@ from src.agents.conversation import Memory
 from src.agents.events import EventSink, TokenEvent
 from src.agents.feedback import FeedbackStore
 from src.agents.graph import Agent
-from src.agents.limits import Limits, StopReason, Waiting
+from src.agents.limits import FallbackConfig, Limits, StopReason, Waiting, load_agent_config
 from src.agents.memory import Summarizer
-from src.agents.model import ChatModel, ModelTurn, TextSink
+from src.agents.model import AnthropicChatModel, ChatModel, ModelChoice, ModelTurn, TextSink
 from src.agents.profile import FactKey, ProfileStore
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import ReminderStore
@@ -33,7 +34,14 @@ from src.api.config import RateLimit, ServiceConfig
 from src.api.keys import key_hash, parse_keys
 from src.api.limits import until_midnight
 from src.api.schemas import MAX_QUESTION_CHARS, ErrorOut
-from src.api.service import FarmerDesk, Service, farmers_in, get_service
+from src.api.service import (
+    FarmerDesk,
+    Service,
+    fallback_models,
+    farmers_in,
+    get_service,
+    load_fallback,
+)
 from src.api.stream import MAX_TAG_CHARS, release, watched
 from src.documents.masking import FarmerIdentity
 from src.llm.calls import CallKind, ModelCallError
@@ -52,6 +60,7 @@ IDENTITY = FarmerIdentity(farm=(FARM,))
 TAGGED = "Договори [ГОСПОДАРСТВО]: k_001."
 SHOWN = f"Договори {FARM}: k_001."
 QUESTION = {"question": "Які в мене договори?"}
+OVERLOADED = ModelCallError(CallKind.STATUS, "overloaded", 529)
 
 KEY_A, KEY_B, KEY_Z = "key-of-farmer-a", "key-of-farmer-b", "key-of-farmer-z"
 # farmer_z has a key, but no desk: the service does not serve them
@@ -63,6 +72,7 @@ CONFIG = ServiceConfig(
     daily_budget_usd=1.0,
     cache_ttl_s=600,
     waiting=Waiting(ttl_s=3600, max_threads=5),
+    unavailable_retry_s=60,
 )
 CLOCK_AT = datetime(2026, 12, 5, 23, 0, 15, tzinfo=UTC)  # 45 s to the next minute window
 
@@ -75,6 +85,7 @@ def make_desk(
     farmer: str = "farmer_a",
     tools: Sequence[AgentTool] = (),
     prompt_version: str = "v1",
+    fallback: ChatModel | None = None,
 ) -> FarmerDesk:
     path = tmp_path / "profile.sqlite"
     profile = ProfileStore(path, farmer, MEMORY.fact_ttl_days)
@@ -98,6 +109,7 @@ def make_desk(
         model_name="haiku-5.5",
         prompt_version=prompt_version,
         clock=Clock(),
+        fallbacks=() if fallback is None else (ModelChoice("haiku-4.5", fallback, PRICES),),
     )
     contracts = tmp_path / "contracts" / farmer
     return FarmerDesk(agent=agent, memory=memory, identity=IDENTITY, contracts=contracts)
@@ -386,7 +398,7 @@ async def test_a_new_prompt_version_misses_the_cache(tmp_path: Path) -> None:
 
 
 async def test_an_error_is_never_cached(tmp_path: Path) -> None:
-    model = FakeModel(ModelCallError(CallKind.STATUS, "overloaded", 529), turn(TAGGED))
+    model = FakeModel(turn("", finish="max_tokens"), turn(TAGGED))
     async with serve(("farmer_a", make_desk(model, tmp_path))) as client:
         failed = (await client.post("/ask", json=QUESTION)).json()
         retried = (await client.post("/ask", json=QUESTION)).json()
@@ -394,6 +406,85 @@ async def test_an_error_is_never_cached(tmp_path: Path) -> None:
     assert failed["stop_reason"] == StopReason.ERROR
     assert retried["stop_reason"] == StopReason.ANSWERED
     assert retried["cached"] is False
+
+
+# --- the provider down (#52)
+
+
+async def test_the_fallback_answers_when_the_main_model_is_down(tmp_path: Path) -> None:
+    desk = make_desk(FakeModel(OVERLOADED), tmp_path, fallback=FakeModel(turn(TAGGED)))
+    async with serve(("farmer_a", desk)) as client:
+        reply = await client.post("/ask", json=QUESTION)
+
+    assert reply.status_code == 200
+    assert reply.json()["answer"] == SHOWN
+
+
+async def test_every_model_down_is_a_503_with_retry_after_and_never_a_500(
+    tmp_path: Path,
+) -> None:
+    desk = make_desk(FakeModel(OVERLOADED), tmp_path, fallback=FakeModel(OVERLOADED))
+    async with serve(("farmer_a", desk)) as client:
+        reply = await client.post("/ask", json=QUESTION)
+
+    assert reply.status_code == 503
+    assert reply.headers["Retry-After"] == str(CONFIG.unavailable_retry_s)
+    assert "недоступн" in reply.json()["detail"]
+
+
+async def test_a_model_down_is_never_cached(tmp_path: Path) -> None:
+    model = FakeModel(OVERLOADED, turn(TAGGED))
+    async with serve(("farmer_a", make_desk(model, tmp_path))) as client:
+        failed = await client.post("/ask", json=QUESTION)
+        retried = (await client.post("/ask", json=QUESTION)).json()
+
+    assert failed.status_code == 503
+    assert retried["stop_reason"] == StopReason.ANSWERED
+    assert retried["cached"] is False
+
+
+async def test_every_model_down_in_the_stream_ends_it_with_an_error_that_says_when_to_retry(
+    tmp_path: Path,
+) -> None:
+    desk = make_desk(FakeModel(OVERLOADED), tmp_path, fallback=FakeModel(OVERLOADED))
+    async with serve(("farmer_a", desk)) as client:
+        reply = await client.post("/ask/stream", json=QUESTION)
+
+    told = events(reply.text)
+    assert [kind for kind, _ in told] == ["fallback", "error"]
+    assert told[-1][1]["retry_after_s"] == CONFIG.unavailable_retry_s
+
+
+async def test_the_stream_tells_the_fallback_and_drops_the_text_of_the_failed_call(
+    tmp_path: Path,
+) -> None:
+    desk = make_desk(FailsMidText(), tmp_path, fallback=FakeModel(turn("Готово.")))
+    async with serve(("farmer_a", desk)) as client:
+        reply = await client.post("/ask/stream", json=QUESTION)
+
+    told = events(reply.text)
+    assert [kind for kind, _ in told] == ["token", "fallback", "token", "token", "step", "done"]
+    assert told[1][1] == {"step": 1, "model": "haiku-4.5"}
+    # the tag the failed call was cut in is dropped, not shown with the fallback's text
+    assert "".join(str(data["text"]) for kind, data in told[2:] if kind == "token") == "Готово."
+
+
+async def test_a_confirmation_that_acted_is_told_even_with_every_model_down(
+    tmp_path: Path, reminder_tool: AgentTool
+) -> None:
+    model = FakeModel(turn("Збережу.", remind()), OVERLOADED)  # type: ignore[arg-type]
+    desk = make_desk(model, tmp_path, tools=(reminder_tool,))
+    async with serve(("farmer_a", desk)) as client:
+        asked = (await client.post("/ask", json=QUESTION)).json()
+        reply = await client.post(
+            "/confirm", json={"thread_id": asked["thread_id"], "approved": True}
+        )
+
+    # the reminder is saved: a 503 would say nothing was done, and a retry would be a 409
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["stop_reason"] == StopReason.UNAVAILABLE
+    assert "save_reminder" in body["answer"]
 
 
 async def test_a_new_contract_misses_the_cache(tmp_path: Path) -> None:
@@ -690,6 +781,32 @@ def test_a_farmer_is_served_only_with_a_folder_and_a_playbook(tmp_path: Path) ->
     assert farmers_in(root, playbooks) == ("farmer_a", "farmer_c")
 
 
+def test_the_service_falls_back_only_to_a_model_its_client_can_call() -> None:
+    config = load_agent_config()
+    openrouter = FallbackConfig(model="gpt-4o", max_cost_usd=0.1)
+
+    with pytest.raises(ValueError, match="gpt-4o"):
+        load_fallback(config.model_copy(update={"fallback": openrouter}))
+    assert load_fallback(config.model_copy(update={"fallback": None})) is None
+
+
+async def test_the_fallback_runs_on_the_same_pool_with_its_own_timeout_and_retries() -> None:
+    settings = load_fallback(load_agent_config())
+    assert settings is not None
+    async with anthropic.AsyncAnthropic(api_key="test", timeout=1, max_retries=0) as client:
+        [choice] = fallback_models(settings, client)
+
+        assert isinstance(choice.model, AnthropicChatModel)
+        own = choice.model.client
+        assert (own.timeout, own.max_retries) == (
+            settings.model.timeout_s,
+            settings.model.max_retries,
+        )
+        assert own._client is client._client  # one pool of connections, closed with `client`
+        assert (choice.name, choice.prices) == (settings.name, settings.prices)
+        assert fallback_models(None, client) == ()
+
+
 def test_no_farmer_to_serve_stops_the_start(tmp_path: Path) -> None:
     (tmp_path / "farmers" / "farmer_b").mkdir(parents=True)
 
@@ -745,6 +862,6 @@ async def test_text_held_for_a_tag_is_not_lost_when_the_model_breaks_off(tmp_pat
         reply = await client.post("/ask/stream", json=QUESTION)
 
     told = events(reply.text)
-    assert [kind for kind, _ in told] == ["token", "token", "done"]
+    assert [kind for kind, _ in told] == ["token", "token", "error"]
     assert "".join(str(data["text"]) for kind, data in told if kind == "token") == "Ваше [ГОСПО"
-    assert told[-1][1]["stop_reason"] == StopReason.ERROR
+    assert told[-1][1]["retry_after_s"] == CONFIG.unavailable_retry_s

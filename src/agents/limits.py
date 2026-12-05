@@ -30,7 +30,10 @@ class StopReason(StrEnum):
     MAX_STEPS = "max_steps"
     BUDGET = "budget"  # tokens or dollars
     TIMEOUT = "timeout"  # the whole request took too long
-    ERROR = "error"  # the model call failed after the SDK's retries
+    # the model's reply cannot be acted on: malformed, refused, cut by max_tokens
+    ERROR = "error"
+    # every model of the chain is down after the SDK's retries: busy, out of reach (#52)
+    UNAVAILABLE = "unavailable"
     # not a limit: a tool with a side effect waits for the farmer's yes (graph.py, Agent.resume)
     AWAITING_CONFIRMATION = "awaiting_confirmation"
 
@@ -99,6 +102,16 @@ class MemoryConfig(BaseModel):
         return self
 
 
+class FallbackConfig(BaseModel):
+    """The model the agent thinks with when its own is down (#52), and its own cost limit: a
+    dearer model would stop at the main model's limit after its first call."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str  # a section of configs/models.yaml, not the main model's
+    max_cost_usd: float = Field(gt=0)
+
+
 class AgentConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -106,6 +119,7 @@ class AgentConfig(BaseModel):
     limits: Limits
     memory: MemoryConfig
     retries: RetryPolicy = RetryPolicy()
+    fallback: FallbackConfig | None = None  # the service's; the CLI runs of stage 3 use none
 
     @model_validator(mode="after")
     def _retries_fit_the_tool_timeout(self) -> Self:
@@ -129,6 +143,14 @@ def load_agent_config(path: Path = AGENT_CONFIG_PATH) -> AgentConfig:
         raise ValueError(f"{path}: {error}") from error
     if config.model not in MODELS:
         raise ValueError(f"{path}: model {config.model!r} is not a section of configs/models.yaml")
+    if config.fallback is not None:
+        fallback = config.fallback.model
+        if fallback not in MODELS:
+            raise ValueError(
+                f"{path}: fallback {fallback!r} is not a section of configs/models.yaml"
+            )
+        if fallback == config.model:
+            raise ValueError(f"{path}: fallback {fallback!r} is the main model: it falls with it")
     return config
 
 

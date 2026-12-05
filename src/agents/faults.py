@@ -21,6 +21,12 @@ asyncio.sleep: while one request waits to retry, the event loop serves the other
 
 Schema. Every answer is checked by the tool's output schema (tools.AgentTool.check_output); an
 answer off its schema is an error in the trace, never a result with a field silently missing.
+
+Model faults (#52). MODEL_FAULTS=503 (env) names one fault per model of the chain the agent
+thinks with, the main model first: MODEL_FAULTS=503 takes the main model down and leaves the
+fallback real, MODEL_FAULTS=503,503 takes both down. A model with a fault fails every call, as a
+model still down after the SDK's own retries would, and is never called. A model has no schema to
+drift from, so `schema` is refused there.
 """
 
 import asyncio
@@ -38,8 +44,10 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from src.agents.tools import AgentTool
+from src.llm.calls import CallKind, ModelCallError
 
 FAULTS_ENV = "FAULTS"
+MODEL_FAULTS_ENV = "MODEL_FAULTS"
 DRIFT_SUFFIX = "_v2"  # a renamed field, as a new version of an API would name it
 
 RETRYABLE_STATUS = frozenset({408, 429})  # and every 5xx; not 409: a conflict is no busy server
@@ -66,16 +74,20 @@ class FaultPlan(BaseModel):
     kinds: tuple[FaultKind, ...] = ()
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] = os.environ) -> "FaultPlan":
-        """FAULTS=timeout,429 → (timeout, 429); an unknown fault stops the start."""
-        names = [name.strip() for name in environ.get(FAULTS_ENV, "").split(",")]
-        known = {kind.value: kind for kind in FaultKind}
+    def from_env(
+        cls,
+        environ: Mapping[str, str] = os.environ,
+        *,
+        variable: str = FAULTS_ENV,
+        allowed: tuple[FaultKind, ...] = tuple(FaultKind),
+    ) -> "FaultPlan":
+        """FAULTS=timeout,429 → (timeout, 429); a fault not `allowed` stops the start."""
+        names = [name.strip() for name in environ.get(variable, "").split(",")]
+        known = {kind.value: kind for kind in allowed}
         kinds = []
         for name in filter(None, names):
             if name not in known:
-                raise ValueError(
-                    f"{FAULTS_ENV}: unknown fault {name!r}; known: {', '.join(known)}"
-                )
+                raise ValueError(f"{variable}: unknown fault {name!r}; known: {', '.join(known)}")
             kinds.append(known[name])
         return cls(kinds=tuple(kinds))
 
@@ -85,6 +97,21 @@ class FaultPlan(BaseModel):
 
 
 NO_FAULTS = FaultPlan()
+MODEL_FAULT_KINDS = (FaultKind.TIMEOUT, FaultKind.RATE_LIMIT, FaultKind.UNAVAILABLE)
+
+
+def model_fault_plan(environ: Mapping[str, str] = os.environ) -> FaultPlan:
+    """MODEL_FAULTS=503,503 → the faults of the main model and of the fallback, in order."""
+    return FaultPlan.from_env(environ, variable=MODEL_FAULTS_ENV, allowed=MODEL_FAULT_KINDS)
+
+
+def injected_model_error(kind: FaultKind) -> ModelCallError:
+    """A model down as the agent meets it after the SDK's retries: transient, so it may fall
+    back. Only the kinds of MODEL_FAULT_KINDS: model_fault_plan lets no other through."""
+    if kind is FaultKind.TIMEOUT:
+        return ModelCallError(CallKind.TIMEOUT, "timeout (injected)")
+    status_code = INJECTED_STATUS[kind]
+    return ModelCallError(CallKind.STATUS, f"HTTP {status_code} (injected)", status_code)
 
 
 class RetryPolicy(BaseModel):

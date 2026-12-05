@@ -27,6 +27,17 @@ charged (`cached: true`). A run holds its most cost (max_cost_usd) on the key be
 and gives back the rest at its end; a run cut short keeps the hold, one that raised gives it
 back (a 409, a 500: nothing a client could cause to run for free).
 
+The provider down (#52): the agent falls back to its second model (graph.py), and a stream
+tells it as a `fallback` event (step, model): the text of that step so far is dropped, the
+fallback writes it again. Every model down is never a 500: /ask is a 503 with Retry-After
+(configs/service.yaml unavailable_retry_s), a stream, whose 200 is already sent, ends with an
+`error` event that carries retry_after_s. /confirm is not: the farmer's yes has run the action
+before the model was asked, and a retry would be a 409, so it answers 200 with the partial answer,
+which shows what was done. Such a run is never cached; what it spent is charged as any run's.
+The hold is the main model's max_cost_usd, while a run on the fallback may cost up to the
+fallback's: a run that ends is charged its real cost, so only runs in flight, or cut short by a
+farmer gone, may pass the day's budget, by at most the rate limit's runs at once.
+
 A request the schemas refuse is a 422 before any model call. A failure of the service itself is
 a 500 with a message for the farmer, and the error in the log.
 """
@@ -48,7 +59,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from redis.exceptions import RedisError
 
 from src.agents.conversation import ask, farmer_text, memory_context
-from src.agents.events import EventSink, StepEvent, TokenEvent
+from src.agents.events import EventSink, FallbackEvent, StepEvent, TokenEvent
 from src.agents.graph import NothingToConfirm
 from src.agents.limits import StopReason
 from src.agents.memory import Dialogue
@@ -62,6 +73,7 @@ from src.api.stream import release, watched
 from src.documents.masking import unmask
 
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
+UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +129,7 @@ async def ask_once(
     if (hit := await read_cached(service.redis, key)) is not None:
         return _served(hit, desk, started)
     trace = await _charged(service, who, desk, lambda: _ask(desk, service, body.question, None))
+    _refuse_unavailable(trace, service, who)
     await keep(service.redis, key, trace, service.config.cache_ttl_s, service.clock())
     return response(trace, desk)
 
@@ -145,11 +158,20 @@ async def ask_streamed(
                     if text:
                         yield _token(step, text, desk)
                     continue
+                if isinstance(item, FallbackEvent):  # the failed call's text is no answer
+                    held = ""
+                    yield ServerSentEvent(event="fallback", data=item.model_dump(exclude={"kind"}))
+                    continue
                 if held:  # the step's text has ended (a step, or a model that broke off)
                     yield _token(step, held, desk)
                     held = ""
                 if isinstance(item, StepEvent):
                     yield ServerSentEvent(event="step", data=item.model_dump(exclude={"kind"}))
+                elif item.stop_reason is StopReason.UNAVAILABLE:
+                    _log_unavailable(item, who)
+                    retry_s = service.config.unavailable_retry_s
+                    out = ErrorOut(message=UNAVAILABLE_MESSAGE, retry_after_s=retry_s)
+                    yield ServerSentEvent(event="error", data=out)
                 else:
                     await keep(service.redis, key, item, service.config.cache_ttl_s, service.clock())
                     yield ServerSentEvent(event="done", data=response(item, desk))
@@ -172,6 +194,8 @@ async def confirm_action(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "no action of this thread waits for a confirmation"
         ) from None
+    if trace.stop_reason is StopReason.UNAVAILABLE:  # it acted: told, never refused with a 503
+        _log_unavailable(trace, who)
     return response(trace, desk)  # it acted: never kept
 
 
@@ -209,6 +233,28 @@ async def _admit(service: Service, who: Caller) -> None:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS, reason, headers={"Retry-After": str(wait)}
         )
+
+
+def _refuse_unavailable(trace: Trace, service: Service, who: Caller) -> None:
+    """Every model down: a 503 that says when to come back, never a 500 nor a cached answer."""
+    if trace.stop_reason is not StopReason.UNAVAILABLE:
+        return
+    _log_unavailable(trace, who)
+    raise HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        UNAVAILABLE_MESSAGE,
+        headers={"Retry-After": str(service.config.unavailable_retry_s)},
+    )
+
+
+def _log_unavailable(trace: Trace, who: Caller) -> None:
+    logger.warning(
+        "every model down, request %s of farmer %s after %.4f USD: %s",
+        trace.request_id,
+        who.farmer,
+        trace.cost_usd,
+        trace.error,
+    )
 
 
 async def _cache_key(service: Service, desk: FarmerDesk, who: Caller, question: str) -> str:

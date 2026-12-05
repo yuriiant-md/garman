@@ -128,6 +128,7 @@ def test_the_service_config_of_the_repo_loads() -> None:
     assert config.daily_budget_usd > 0
     assert config.cache_ttl_s > 0
     assert isinstance(config.waiting, Waiting)
+    assert config.unavailable_retry_s > 0
 
 
 def test_a_broken_service_config_names_its_file(tmp_path: Path) -> None:

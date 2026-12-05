@@ -57,6 +57,12 @@ class TraceStep(BaseModel):
     latency_s: float = Field(ge=0)  # the model call only; each tool call has its own
     text: str = ""  # what the model wrote in this step, if anything
     tool_calls: tuple[ToolCall, ...] = ()
+    # the models.yaml section that made the call: the run's own model or its fallback (#52);
+    # None in the traces written before #52, all made by the run's own model
+    model: str | None = None
+    # why this step went to the fallback: the failure of the model before it (#52); None when
+    # the step's model made it at the first try. The failed call's tokens are not in usage.
+    fallback_from: str | None = None
 
 
 class PendingAction(BaseModel):
@@ -104,6 +110,7 @@ class Trace(BaseModel):
     answer: str | None  # on a stop by a limit: what the agent had so far, or None
     error: str | None = None  # what went wrong when stop_reason is error
     faults: tuple[FaultKind, ...] = ()  # injected by FAULTS for this run (faults.py)
+    model_faults: tuple[FaultKind, ...] = ()  # by MODEL_FAULTS, one per model of the chain
     awaiting: tuple[PendingAction, ...] = ()  # when stopped for a confirmation: what is asked
     paused_s: float = Field(default=0, ge=0)  # the farmer deciding; not in latency_s nor limits
     latency_s: float = Field(ge=0)  # the whole request so far, the pauses left out

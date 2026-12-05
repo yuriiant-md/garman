@@ -13,6 +13,10 @@ daily_budget_usd: 1.0
 # How long an answer is served from the cache (src/api/cache.py).
 cache_ttl_s: 86400
 
+# Every model down (the main one and its fallback, configs/agent.yaml): a 503 with this
+# Retry-After, in seconds (#52). An outage of the API seldom ends sooner.
+unavailable_retry_s: 60
+
 # Runs waiting for the farmer's yes (/confirm), kept in memory per farmer (graph.py).
 waiting:
   ttl_s: 86400

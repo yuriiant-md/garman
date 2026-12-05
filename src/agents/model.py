@@ -123,6 +123,46 @@ class ChatModel(Protocol):
     ) -> ModelTurn: ...
 
 
+@dataclass(frozen=True)
+class ModelChoice:
+    """A model of the agent's chain (#52): its models.yaml section, the model, its prices."""
+
+    name: str  # the models.yaml section: what the trace names
+    model: ChatModel
+    prices: tuple[float, float]  # USD per 1M input and output tokens
+    # the request's cost limit while this model thinks; None: the agent's own (limits.py)
+    max_cost_usd: float | None = None
+
+
+THINKING_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+NO_TEXT = "…"  # what is left of a reply that was all thinking: the API refuses an empty one
+
+
+def without_thinking(messages: Sequence[MessageParam]) -> list[MessageParam]:
+    """The dialogue for another model: the thinking blocks of the replies left out.
+
+    A thinking block is signed by the model that wrote it and goes back to that model only; a
+    model asked without thinking, as the fallback is, reads the rest of each reply.
+    """
+    return [_thoughtless(message) for message in messages]
+
+
+def _thoughtless(message: MessageParam) -> MessageParam:
+    content = message["content"]
+    if isinstance(content, str):
+        return message
+    blocks = list(content)  # typed as any iterable: read once
+    kept = [block for block in blocks if _block_type(block) not in THINKING_BLOCKS]
+    if len(kept) == len(blocks):
+        return message
+    return {**message, "content": kept or [{"type": "text", "text": NO_TEXT}]}
+
+
+def _block_type(block: object) -> object:
+    """A block's type, whether a dict (as replies are kept) or an SDK object."""
+    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+
+
 def anthropic_client(config: AnthropicConfig) -> anthropic.AsyncAnthropic:
     """The client with the timeout and retries of models.yaml: one for the whole process.
 

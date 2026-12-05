@@ -83,3 +83,5 @@ class ErrorOut(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     message: str = "Сервіс не зміг відповісти. Спробуйте ще раз за хвилину."
+    # in a stream, whose 200 is already sent: what a 503's Retry-After would say (#52)
+    retry_after_s: int | None = None

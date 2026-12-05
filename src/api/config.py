@@ -24,6 +24,8 @@ class ServiceConfig(BaseModel):
     daily_budget_usd: float = Field(gt=0)  # per key per UTC day
     cache_ttl_s: PositiveInt
     waiting: Waiting
+    # Retry-After of a 503 when every model of the chain is down (#52)
+    unavailable_retry_s: PositiveInt
 
 
 def load_service_config(path: Path = SERVICE_CONFIG_PATH) -> ServiceConfig:

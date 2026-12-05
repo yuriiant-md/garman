@@ -1,0 +1,19 @@
+# The service (stage 4, make serve): what one API key may ask, how long answers are kept.
+# Read by src/api/config.py at the start; a broken value stops the start.
+
+# Requests per key in a fixed window; the next one is a 429 with Retry-After (src/api/limits.py).
+rate_limit:
+  requests: 10
+  window_s: 60
+
+# Dollars per key per UTC day, counted from each run's real cost; then 429 until midnight.
+# A run already started may pass it by its own cost: the cost is known only at its end.
+daily_budget_usd: 1.0
+
+# How long an answer is served from the cache (src/api/cache.py).
+cache_ttl_s: 86400
+
+# Runs waiting for the farmer's yes (/confirm), kept in memory per farmer (graph.py).
+waiting:
+  ttl_s: 86400
+  max_threads: 20

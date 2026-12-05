@@ -1,7 +1,8 @@
 """What the service takes and gives: Pydantic models, so a bad request is a 422, never a 500.
 
-The farmer is named in the request for now; #50 takes them from the API key instead. A question
-has a length cap: the model is paid by the token, and a page of text is not a question.
+The farmer is never named in a request: the API key names them (keys.py, #50), so no one can
+ask as another farmer. A question has a length cap: the model is paid by the token, and a page of
+text is not a question.
 
 The answers carry the farmer's text (the farmer's own details back in place of their tags,
 conversation.farmer_text) and what the run cost; the trace with every step stays on the server.
@@ -13,12 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from src.agents.limits import StopReason
 from src.agents.trace import PendingAction, Trace
-from src.servers.contract_access import ID_PATTERN
 
 MAX_QUESTION_CHARS = 2000
 THREAD_ID_PATTERN = r"[0-9a-f]{32}"  # graph.Agent.run: uuid4().hex
 
-FarmerId = Annotated[str, StringConstraints(pattern=rf"^{ID_PATTERN}$")]
 Question = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUESTION_CHARS)
 ]
@@ -27,7 +26,6 @@ Question = Annotated[
 class AskRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    farmer: FarmerId
     question: Question
 
 
@@ -36,7 +34,6 @@ class ConfirmRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    farmer: FarmerId
     thread_id: Annotated[str, StringConstraints(pattern=rf"^{THREAD_ID_PATTERN}$")]
     approved: StrictBool
 
@@ -54,6 +51,7 @@ class AskResponse(BaseModel):
     steps: int = Field(ge=0)
     cost_usd: float = Field(ge=0)
     latency_s: float = Field(ge=0)
+    cached: bool = False  # from the answer cache (cache.py): no model call, nothing paid
 
     @classmethod
     def of(cls, trace: Trace, answer: str | None) -> Self:

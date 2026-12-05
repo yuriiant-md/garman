@@ -3,15 +3,20 @@
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
+from langgraph.checkpoint.base import CheckpointTuple
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import JsonValue
 
 from src.agents.events import AgentEvent, StepEvent, TokenEvent
-from src.agents.graph import DECLINED, Agent, NothingToConfirm
-from src.agents.limits import Limits, StopReason
+from src.agents.graph import DECLINED, Agent, NothingToConfirm, new_checkpointer
+from src.agents.limits import Limits, StopReason, Waiting
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import ReminderStore
 from src.agents.tools import AgentTool, Tool, ToolDescription, ToolRefused
@@ -24,6 +29,7 @@ from tests.test_agent_graph import PRICES, SEARCH, Found, QueryArgs, found
 LIMITS = Limits(
     max_steps=6, max_tokens=10_000, max_cost_usd=1.0, tool_timeout_s=1, request_timeout_s=60
 )
+WAITING = Waiting(ttl_s=3600, max_threads=2)
 TODAY = date(2026, 11, 22)
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc)
 pytestmark = pytest.mark.anyio
@@ -54,7 +60,12 @@ def reminder_tool(tmp_path: Path, store: ReminderStore) -> AgentTool:
     return save_reminder_tool(store, shelf, today=lambda: TODAY, now=lambda: NOW)
 
 
-def make_agent(model: FakeModel, reminder_tool: AgentTool, clock: Clock | None = None) -> Agent:
+def make_agent(
+    model: FakeModel,
+    reminder_tool: AgentTool,
+    clock: Clock | None = None,
+    waiting: Waiting | None = None,
+) -> Agent:
     return Agent(
         model=model,
         tools=(SEARCH, reminder_tool),
@@ -64,6 +75,7 @@ def make_agent(model: FakeModel, reminder_tool: AgentTool, clock: Clock | None =
         model_name="haiku-5.5",
         prompt_version="v1",
         clock=clock or Clock(),
+        waiting=waiting,
     )
 
 
@@ -281,6 +293,97 @@ async def test_a_finished_request_is_dropped_from_the_checkpoint(reminder_tool: 
     await agent.resume(waiting.thread_id, approved=True)
 
     assert agent.checkpointer.get_tuple(config) is None  # type: ignore[arg-type]
+
+
+# --- how long and how many runs wait (the service, #50)
+
+
+async def test_a_question_past_its_time_has_nothing_to_confirm_and_is_dropped(
+    reminder_tool: AgentTool, store: ReminderStore
+) -> None:
+    clock = Clock()
+    agent = make_agent(asks_to_remind(remind()), reminder_tool, clock=clock, waiting=WAITING)
+    waiting = await agent.run("Нагадай про оплату")
+
+    clock.now += WAITING.ttl_s + 1
+    with pytest.raises(NothingToConfirm):
+        await agent.resume(waiting.thread_id, approved=True)
+
+    config = {"configurable": {"thread_id": waiting.thread_id}}
+    assert agent.checkpointer.get_tuple(config) is None  # type: ignore[arg-type]
+    assert store.all() == ()
+
+
+async def test_a_question_within_its_time_is_answered(reminder_tool: AgentTool) -> None:
+    clock = Clock()
+    agent = make_agent(asks_to_remind(remind()), reminder_tool, clock=clock, waiting=WAITING)
+    waiting = await agent.run("Нагадай про оплату")
+
+    clock.now += WAITING.ttl_s - 1
+    trace = await agent.resume(waiting.thread_id, approved=True)
+
+    assert trace.stop_reason == StopReason.ANSWERED
+
+
+async def test_a_new_question_drops_the_oldest_waiting_one_past_the_cap(
+    reminder_tool: AgentTool,
+) -> None:
+    clock = Clock()
+    model = FakeModel(
+        *(turn("Збережу.", remind(f"r{n}")) for n in range(3)),  # type: ignore[arg-type]
+        turn("Готово."),
+    )
+    agent = make_agent(model, reminder_tool, clock=clock, waiting=WAITING)
+    threads = []
+    for _ in range(3):
+        threads.append((await agent.run("Нагадай про оплату")).thread_id)
+        clock.now += 1
+
+    # gone at the third question already: no more than max_threads ever wait
+    oldest = {"configurable": {"thread_id": threads[0]}}
+    assert agent.checkpointer.get_tuple(oldest) is None  # type: ignore[arg-type]
+    with pytest.raises(NothingToConfirm):
+        await agent.resume(threads[0], approved=True)
+    for thread in threads[1:]:
+        assert (await agent.resume(thread, approved=False)).stop_reason == StopReason.ANSWERED
+
+
+async def test_a_new_question_drops_the_waiting_ones_past_their_time(
+    reminder_tool: AgentTool,
+) -> None:
+    clock = Clock()
+    agent = make_agent(asks_to_remind(remind()), reminder_tool, clock=clock, waiting=WAITING)
+    old = await agent.run("Нагадай про оплату")
+    clock.now += WAITING.ttl_s + 1
+
+    await agent.run("Які в мене договори?")
+
+    config = {"configurable": {"thread_id": old.thread_id}}
+    assert agent.checkpointer.get_tuple(config) is None  # type: ignore[arg-type]
+
+
+class UnlistableSaver(InMemorySaver):
+    """Keeps runs as usual, but cannot list them: the tidying up breaks."""
+
+    async def alist(self, *args: Any, **kwargs: Any) -> AsyncIterator[CheckpointTuple]:
+        raise RuntimeError("cannot list")
+        yield  # an async generator, as the real one
+
+
+async def test_a_broken_tidying_up_neither_stops_a_question_nor_a_yes(
+    reminder_tool: AgentTool, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = replace(
+        make_agent(asks_to_remind(remind()), reminder_tool, waiting=WAITING),
+        checkpointer=UnlistableSaver(serde=new_checkpointer().serde),
+    )
+
+    waiting = await agent.run("Нагадай про оплату")
+    trace = await agent.resume(waiting.thread_id, approved=True)
+
+    assert waiting.stop_reason == StopReason.AWAITING_CONFIRMATION
+    assert trace.stop_reason == StopReason.ANSWERED
+    assert "not tidied" in caplog.text
 
 
 # --- refused before the farmer is asked

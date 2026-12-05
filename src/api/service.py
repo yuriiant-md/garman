@@ -2,8 +2,12 @@
 
 The lifespan opens, for the whole process: one client of the API (its pool of connections),
 the MCP servers `contracts` and `calculators` of each farmer, the corpus search (bge-m3, the
-reranker, Qdrant), and an agent with its memory for each farmer. A farmer is served with both a
-folder of contracts (data/raw/farmers/, scripts/setup_farmers.py) and a playbook
+reranker, Qdrant), Redis (REDIS_URL: the limits and the answer cache, #50), and an agent with its
+memory for each farmer. It reads configs/service.yaml and the API keys (GARMAN_API_KEYS, keys.py).
+No Qdrant or no Redis stops the start: without Redis no limit or budget would hold.
+
+A farmer is served with both a folder of contracts (data/raw/farmers/, scripts/setup_farmers.py)
+and a playbook
 (configs/playbooks/, which the calculators need to start); a folder without one is skipped, with a
 warning: farmer_b of the stage 3 tasks is only "another farmer". Each farmer's agent holds the
 runs waiting for that farmer's yes (graph.py), so a thread of one farmer is unknown to another's.
@@ -25,16 +29,18 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request, status
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from scripts.chunk_rag import CHUNKS_PATH
 from scripts.index_rag import QDRANT_URL, STRUCTURAL_COLLECTION, reachable_client
@@ -52,6 +58,8 @@ from src.agents.profile_tool import profile_tools
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import OUTBOX_DIR, ReminderStore
 from src.agents.tools import AgentTool
+from src.api.config import ServiceConfig, load_service_config
+from src.api.keys import ApiKeys, load_keys
 from src.documents.masking import IDENTITY_NAME, FarmerIdentity, load_identity
 from src.extraction.anthropic_extractor import AnthropicConfig
 from src.extraction.prompts import Prompt, load_prompt
@@ -63,15 +71,16 @@ from src.rag.documents import read_jsonl
 from src.rag.embedding import bge_m3
 from src.rag.index import index_stamp
 from src.rag.search import Searcher, bge_reranker
-from src.servers.calculators_server import PLAYBOOKS_DIR_ENV
+from src.servers.calculators_server import PLAYBOOKS_DIR_ENV, RATES_PATH_ENV
 from src.servers.contract_access import ID_PATTERN, ContractShelf
 from src.servers.contracts_server import CONTRACTS_DIR_ENV, DEFAULT_CONTRACTS_DIR
-from src.tools.playbook import PLAYBOOKS_DIR
+from src.tools.playbook import PLAYBOOKS_DIR, RATES_PATH
 
 AGENT_PROMPT_PATH = Path("prompts/agent_v5.md")  # the prompt of the stage 3 runs
 TRACES_DIR = Path("data/traces")  # the farmers' questions: never in git
 WORKER_THREADS = 32  # the local tools, the SQLite reads, and room for abandoned tool calls
 FARMER_FOLDER = re.compile(ID_PATTERN)
+REDIS_URL = "redis://127.0.0.1:6379/0"  # docker compose up -d redis
 
 logger = logging.getLogger(__name__)
 
@@ -83,17 +92,34 @@ class FarmerDesk:
     agent: Agent
     memory: Memory
     identity: FarmerIdentity
+    contracts: Path  # the farmer's folder of contracts
+    # what the calculators read beside the contracts: the farmer's playbook, the rates
+    config_files: tuple[Path, ...] = ()
+
+    @property
+    def grounds(self) -> tuple[Path, ...]:
+        """The files the farmer's answers rest on: their changes are cache.py's new keys."""
+        return (self.contracts, *self.config_files)
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
 class Service:
     desks: Mapping[str, FarmerDesk]
+    redis: Redis  # what each key spent (limits.py) and the answers kept (cache.py)
+    config: ServiceConfig
+    keys: ApiKeys
     trace_file: Path | None = None  # where each request's trace is appended
+    clock: Callable[[], datetime] = field(default=utc_now)  # the limits' windows and days
 
     def desk(self, farmer: str) -> FarmerDesk:
-        """The farmer's desk; an unknown farmer is the request's fault: 422."""
+        """The farmer's desk. A key of a farmer the service does not serve (no folder or no
+        playbook) is a 403: the key is good, the farmer cannot be served here."""
         if farmer not in self.desks:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "unknown farmer")
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "the farmer of this key is not served")
         return self.desks[farmer]
 
 
@@ -115,7 +141,11 @@ class Settings:
     chunks: tuple[Chunk, ...]
     contracts_root: Path
     playbooks: Path  # configs/playbooks/: a farmer without one is not served
+    rates: Path  # configs/rates.yaml, as the calculators read it
     qdrant_url: str
+    service: ServiceConfig  # configs/service.yaml
+    keys: ApiKeys
+    redis_url: str
 
 
 def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
@@ -130,7 +160,11 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         chunks=read_jsonl(CHUNKS_PATH, Chunk),
         contracts_root=Path(environ.get(CONTRACTS_DIR_ENV, str(DEFAULT_CONTRACTS_DIR))),
         playbooks=Path(environ.get(PLAYBOOKS_DIR_ENV, str(PLAYBOOKS_DIR))),
+        rates=Path(environ.get(RATES_PATH_ENV) or RATES_PATH),
         qdrant_url=environ.get("QDRANT_URL", QDRANT_URL),
+        service=load_service_config(),
+        keys=load_keys(environ),
+        redis_url=environ.get("REDIS_URL") or REDIS_URL,  # REDIS_URL= of .env.example is empty
     )
 
 
@@ -142,9 +176,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = load_settings()
     async with AsyncExitStack() as stack:
         search = open_search(stack, settings)
-        app.state.service = await open_service(stack, settings, search)
+        redis = await open_redis(stack, settings.redis_url)
+        app.state.service = await open_service(stack, settings, search, redis)
         logger.info("serving farmers: %s", ", ".join(app.state.service.desks))
+        if keyless := sorted(settings.keys.farmers() - set(app.state.service.desks)):
+            logger.warning("API keys of farmers not served: %s", ", ".join(keyless))
         yield
+
+
+async def open_redis(stack: AsyncExitStack, url: str) -> Redis:
+    """A client of Redis, closed with `stack`; checked at once, so a service that could not
+    count a request never starts. The URL is not logged: it may hold a password."""
+    client = Redis.from_url(url)
+    stack.push_async_callback(client.aclose)
+    try:
+        await client.ping()
+    except RedisError as error:
+        raise RuntimeError(f"Redis is not reachable (REDIS_URL): {type(error).__name__}") from None
+    return client
 
 
 def open_search(stack: AsyncExitStack, settings: Settings) -> Search:
@@ -172,7 +221,9 @@ def farmers_in(root: Path, playbooks: Path) -> tuple[str, ...]:
     return farmers
 
 
-async def open_service(stack: AsyncExitStack, settings: Settings, search: Search) -> Service:
+async def open_service(
+    stack: AsyncExitStack, settings: Settings, search: Search, redis: Redis
+) -> Service:
     """Every farmer's MCP servers and one client of the API, closed when `stack` is."""
     farmers = farmers_in(settings.contracts_root, settings.playbooks)
     extra_env = {CONTRACTS_DIR_ENV: str(settings.contracts_root.resolve())}
@@ -203,7 +254,13 @@ async def open_service(stack: AsyncExitStack, settings: Settings, search: Search
     )
     desks = {farmer: farmer_desk(farmer, connections[farmer].tools, shared) for farmer in farmers}
     started = datetime.now().strftime(RUN_STAMP_FORMAT)
-    return Service(desks=MappingProxyType(desks), trace_file=TRACES_DIR / f"{started}.jsonl")
+    return Service(
+        desks=MappingProxyType(desks),
+        redis=redis,
+        config=settings.service,
+        keys=settings.keys,
+        trace_file=TRACES_DIR / f"{started}.jsonl",
+    )
 
 
 @dataclass(frozen=True)
@@ -245,6 +302,14 @@ def farmer_desk(farmer: str, server_tools: tuple[AgentTool, ...], shared: Shared
         prompt_version=settings.prompt.version,
         retry=settings.config.retries,
         faults=shared.faults,
+        waiting=settings.service.waiting,
     )
-    identity = load_identity(settings.contracts_root / farmer / IDENTITY_NAME)
-    return FarmerDesk(agent=agent, memory=memory, identity=identity)
+    folder = settings.contracts_root / farmer
+    identity = load_identity(folder / IDENTITY_NAME)
+    return FarmerDesk(
+        agent=agent,
+        memory=memory,
+        identity=identity,
+        contracts=folder,
+        config_files=(settings.playbooks / f"{farmer}.yaml", settings.rates),
+    )

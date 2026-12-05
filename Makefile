@@ -8,7 +8,8 @@ KEEP_AWAKE := $(if $(shell command -v caffeinate),caffeinate -i,)
 QDRANT_READY_URL := http://127.0.0.1:6333/readyz
 QDRANT_WAIT_TRIES := 30
 
-.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo serve
+.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo redis \
+	serve api-key
 
 install:
 	uv sync
@@ -81,6 +82,20 @@ agent-demo: qdrant
 # make agent. On a stop, uvicorn finishes the open requests (up to GRACE_S) before the farmers'
 # MCP servers close.
 GRACE_S := 30
-serve: qdrant farmers
+REDIS_WAIT_TRIES := 30
+# Redis keeps what each API key asked and spent, and the answer cache.
+redis:
+	docker compose up -d redis
+	@for i in $$(seq $(REDIS_WAIT_TRIES)); do \
+		docker compose exec -T redis redis-cli ping >/dev/null 2>&1 && exit 0; sleep 1; \
+	done; echo "Redis is not ready" >&2; exit 1
+
+serve: qdrant redis farmers
 	$(KEEP_AWAKE) uv run python -m scripts.index_rag
 	uv run $(ENV_FILE) uvicorn src.api.app:app --timeout-graceful-shutdown $(GRACE_S)
+
+# A new API key of the service: make api-key FARMER=farmer_c. Prints the key once and the line
+# of its hash for GARMAN_API_KEYS in .env; then restart the service.
+api-key:
+	@test -n "$(FARMER)" || { echo "usage: make api-key FARMER=farmer_c" >&2; exit 2; }
+	@uv run python -m scripts.make_api_key $(FARMER)

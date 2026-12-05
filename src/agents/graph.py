@@ -85,7 +85,7 @@ from src.agents.faults import (
     ToolUnavailable,
     run_guarded,
 )
-from src.agents.limits import Limits, StopReason, Usage, stop_reason
+from src.agents.limits import Limits, StopReason, Usage, Waiting, stop_reason
 from src.agents.model import (
     ChatModel,
     MalformedReply,
@@ -194,6 +194,8 @@ class Agent:
     sleep: Sleep = field(default=asyncio.sleep)  # between retries; tests pass one that counts
     # where a run waits for the farmer's answer; shared by run() and resume() of this agent
     checkpointer: BaseCheckpointSaver[str] = field(default_factory=new_checkpointer)
+    # how long and how many runs may wait there (the service); None: they wait until answered
+    waiting: Waiting | None = None
     # one resume at a time: a double tap must find the question answered, not run the call twice.
     # An asyncio.Lock serves the one event loop it is first used on: the service has one
     resume_lock: asyncio.Lock = field(
@@ -225,6 +227,10 @@ class Agent:
         comes and each step as it ends (events.py); without it no call is streamed.
         """
         state = self._initial_state(question, history, context, summary)
+        # the lock is free, so it is taken at once; while a resume holds it the next run tidies
+        if self.waiting is not None and not self.resume_lock.locked():
+            async with self.resume_lock:
+                await self._forget_stale(room=1)  # room for this run, should it ask too
         return await self._invoke(uuid4().hex, state, trace_file, on_event)
 
     async def resume(
@@ -242,6 +248,7 @@ class Agent:
         if not isinstance(approved, bool):  # "ні" is a true string: only a real bool is an answer
             raise TypeError(f"approved must be a bool, not {type(approved).__name__}")
         async with self.resume_lock:
+            await self._forget_stale(room=0)  # a question past its time is no longer asked
             waiting = (await self._graph().aget_state(self._config(thread_id))).interrupts
             if not waiting:  # answered already (a second tap on «так») or unknown
                 raise NothingToConfirm(f"thread {thread_id}: no action waits for a confirmation")
@@ -290,6 +297,44 @@ class Agent:
         if trace_file is not None:  # a file write: off the loop
             await asyncio.to_thread(append_trace, trace, trace_file)
         return trace
+
+    async def _forget_stale(self, *, room: int) -> None:
+        """Drop the runs waiting past `waiting.ttl_s`, then the oldest ones over
+        `waiting.max_threads - room`. Called under resume_lock: no run is dropped mid-resume.
+
+        Tidying up only frees memory: when it fails, the error goes to the log and the request
+        goes on. The cap is soft: a run skips it while a resume holds the lock, and runs at once
+        may all ask before the next one tidies; an idle service tidies at its next request."""
+        if self.waiting is None:
+            return
+        try:
+            await self._drop_stale(self.waiting, room)
+        except Exception:  # housekeeping: whatever breaks it, the request goes on
+            logger.exception("waiting runs not tidied")
+
+    async def _drop_stale(self, waiting: Waiting, room: int) -> None:
+        asked = await self._asked_at()
+        now = self.clock()
+        stale = {thread for thread, at in asked.items() if now - at > waiting.ttl_s}
+        fresh = sorted((at, thread) for thread, at in asked.items() if thread not in stale)
+        over = len(fresh) - max(0, waiting.max_threads - room)
+        for thread_id in stale | {thread for _, thread in fresh[: max(0, over)]}:
+            await self.checkpointer.adelete_thread(thread_id)
+
+    async def _asked_at(self) -> dict[str, float]:
+        """thread id → when its run asked the farmer, by the agent's clock. A run still going
+        has asked nothing yet: it is not here, so it is never dropped."""
+        graph = self._graph()
+        threads = {
+            saved.config["configurable"]["thread_id"]
+            async for saved in self.checkpointer.alist(None)
+        }
+        asked = {}
+        for thread_id in threads:
+            interrupts = (await graph.aget_state(self._config(thread_id))).interrupts
+            if interrupts:
+                asked[thread_id] = float(interrupts[0].value["asked_s"])
+        return asked
 
     def _config(self, thread_id: str) -> RunnableConfig:
         recursion_limit = self.limits.max_steps * NODES_PER_STEP + RECURSION_MARGIN

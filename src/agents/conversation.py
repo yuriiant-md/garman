@@ -92,7 +92,7 @@ async def ask(
         question,
         trace_file,
         history=compacted.messages(),
-        context=await asyncio.to_thread(_memory_context, memory),
+        context=await asyncio.to_thread(memory_context, memory),
         summary=summary,
         on_event=on_event,
     )
@@ -168,7 +168,7 @@ def _quoted(text: str) -> str:
     return text.replace("«", '"').replace("»", '"')
 
 
-def _memory_context(memory: Memory) -> str | None:
+def memory_context(memory: Memory) -> str | None:
     """The profile and the corrections as the request's context: SQLite reads, for a thread."""
     return context(_facts(memory), _corrections(memory))
 

@@ -524,6 +524,19 @@ The earlier runs are kept:
 
 Tests run offline with a scripted model: `tests/test_agent_tasks.py` (the schema, every check, the repo's set), `tests/test_agent_runner.py` (the farmer's answers, an outbox per task, faults and limits per task, `.partial`, no overwrite, the metrics), `tests/test_run_agent_tasks.py`, `tests/test_setup_farmers.py`.
 
+## The answer cache of the service (stage 4)
+
+The service (`src/api/`, `make serve`) answers a question asked before on the same grounds from Redis: no model call, nothing charged, `cached: true` in the answer. The key is a sha256 of everything the answer rests on: the model, the agent prompt's version, the farmer, a fingerprint of the farmer's contract files (name, size, change time), the farmer's profile and corrections the run reads, and the question with its case, spaces and end mark dropped (`src/api/cache.py`). A new contract, a new prompt version or a changed profile changes the key, so the old answer is never read again and expires by its TTL (`cache_ttl_s` in `configs/service.yaml`).
+
+What is never kept, and why:
+
+- **An error or a partial answer** (a limit cut the run short): the next try may well answer, and a kept failure would be served for a day.
+- **A run waiting for the farmer's yes, and `/confirm`**: they act, they do not only tell. A cached «Готово, нагадаю 15 грудня» would save no reminder.
+- **A run that wrote to the farmer's memory or outbox** (`remember_fact`, `forget_fact`, `save_reminder`): served from the cache, the next question would answer as if it had saved the fact or the reminder, and save nothing.
+- **The farmer's details**: the answer is kept masked, with tags, and the farmer's text is put back only when it is served.
+
+The cache only saves money: when Redis fails, a read is a miss and a write is skipped, with the error in the log. The limits fail the other way: without Redis a request is a 503, since nothing could be counted.
+
 ## CI
 
 GitHub Actions (`.github/workflows/ci.yml`) checks every push and pull request, free and with no key: `uv sync --locked` (exactly the versions of `uv.lock`), `pytest`, `mypy`, the rules on the newest run of the answers (`score_answers`, thresholds of `configs/eval.yaml`) and the calibration of the judge (`calibrate_judge`, agreement ≥ 80%). A threshold that is not met fails the run. The tests need neither Qdrant nor the models: Qdrant runs in memory, the embedder and the reranker are replaced by fakes.

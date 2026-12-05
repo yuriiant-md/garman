@@ -47,6 +47,18 @@ class Limits(BaseModel):
     request_timeout_s: float = Field(gt=0)  # the whole request
 
 
+class Waiting(BaseModel):
+    """How long, and how many, runs of one agent may wait for the farmer's yes (graph.py).
+
+    The service (#50) keeps them in memory: a farmer who never answers must not keep them there
+    for good. The CLI asks and resumes at once, so it sets none."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ttl_s: float = Field(gt=0)
+    max_threads: PositiveInt
+
+
 class FeedbackConfig(BaseModel):
     """Which of the farmer's corrections go to the model (feedback.py)."""
 

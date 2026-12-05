@@ -1,4 +1,5 @@
-# Qdrant for the stage 2 search index. Start: docker compose up -d qdrant
+# Qdrant for the stage 2 search index, Redis for the stage 4 service's limits and answer cache.
+# Start: docker compose up -d qdrant redis (make qdrant, make redis)
 services:
   qdrant:
     image: qdrant/qdrant:v1.20.0  # the same version as qdrant-client in pyproject.toml
@@ -9,5 +10,15 @@ services:
     volumes:
       - qdrant_storage:/qdrant/storage  # the index survives a container restart
 
+  redis:
+    image: redis:8.2.3-alpine  # the same major.minor as the redis client in pyproject.toml
+    # appendonly: what each key spent today survives a restart, so a restart is no new budget
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"  # only this machine: no password, as for Qdrant
+    volumes:
+      - redis_data:/data
+
 volumes:
   qdrant_storage:
+  redis_data:

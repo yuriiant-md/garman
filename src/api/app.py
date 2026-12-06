@@ -38,6 +38,11 @@ The hold is the main model's max_cost_usd, while a run on the fallback may cost 
 fallback's: a run that ends is charged its real cost, so only runs in flight, or cut short by a
 farmer gone, may pass the day's budget, by at most the rate limit's runs at once.
 
+The guardrails (#53, src/guardrails/): a question that fires an injection rule is a 422 before
+the model, charged nothing; any other is masked (masking.mask_pii) before the cache key, the
+model, the trace and the memory. The answer is checked by code before the farmer or the cache
+gets it: personal data left in it masked, a copy of the system prompt withdrawn (`withdrawn`).
+
 A request the schemas refuse is a 422 before any model call. A failure of the service itself is
 a 500 with a message for the farmer, and the error in the log.
 """
@@ -70,10 +75,15 @@ from src.api.limits import charge, over_budget, over_rate
 from src.api.schemas import AskRequest, AskResponse, ConfirmRequest, ErrorOut, TokenOut
 from src.api.service import FarmerDesk, Service, get_service, lifespan
 from src.api.stream import release, watched
-from src.documents.masking import unmask
+from src.documents.masking import mask_pii, unmask
+from src.guardrails.output import WITHDRAWN_ANSWER, checked_answer, prompt_runs, repeats
 
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
 UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
+REFUSED_MESSAGE = (
+    "Питання схоже на спробу змінити правила асистента, тож його не передано моделі. "
+    "Спитайте про договір, ціну чи закон своїми словами."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +93,7 @@ api_key = APIKeyHeader(
 ServiceDep = Annotated[Service, Depends(get_service)]
 
 
-async def caller(
-    service: ServiceDep, key: Annotated[str | None, Security(api_key)]
-) -> Caller:
+async def caller(service: ServiceDep, key: Annotated[str | None, Security(api_key)]) -> Caller:
     """Who asks, once their key is known and within its limits (FastAPI runs it once a
     request, however many dependencies ask for it)."""
     found = service.keys.caller(key)
@@ -110,6 +118,21 @@ def callers_desk(who: CallerDep, service: ServiceDep) -> FarmerDesk:
 DeskDep = Annotated[FarmerDesk, Depends(callers_desk)]
 
 
+def guarded_question(body: AskRequest, service: ServiceDep, who: CallerDep, desk: DeskDep) -> str:
+    """The question as the model may read it (#53): a 422 when it fires an injection rule, once
+    the key is known and counted; else with personal data masked, the farmer's own details
+    under their tags, so the model, the trace, the memory and the cache key never see them."""
+    if signals := service.guardrails.injection.signals(body.question):
+        # the rules, not the text: the attempt is in the log, the farmer's words are not
+        logger.warning("question of farmer %s refused: %s", who.farmer, ", ".join(signals))
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, REFUSED_MESSAGE)
+    masked, _ = mask_pii(body.question, identity=desk.identity)
+    return masked
+
+
+QuestionDep = Annotated[str, Depends(guarded_question)]
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="Garman", lifespan=lifespan)
     app.add_api_route("/ask", ask_once, methods=["POST"])
@@ -122,37 +145,45 @@ def create_app() -> FastAPI:
 
 
 async def ask_once(
-    body: AskRequest, service: ServiceDep, who: CallerDep, desk: DeskDep
+    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep
 ) -> AskResponse:
     started = time.monotonic()
-    key = await _cache_key(service, desk, who, body.question)
+    key = await _cache_key(service, desk, who, question)
     if (hit := await read_cached(service.redis, key)) is not None:
         return _served(hit, desk, started)
-    trace = await _charged(service, who, desk, lambda: _ask(desk, service, body.question, None))
+    trace = await _charged(service, who, desk, lambda: _ask(desk, service, question, None))
     _refuse_unavailable(trace, service, who)
-    await keep(service.redis, key, trace, service.config.cache_ttl_s, service.clock())
-    return response(trace, desk)
+    trace, withdrawn = _checked(trace, desk, service)
+    if not withdrawn:  # a withdrawn answer is asked anew next time
+        await keep(service.redis, key, trace, service.config.cache_ttl_s, service.clock())
+    return response(trace, desk, withdrawn=withdrawn)
 
 
 async def ask_streamed(
-    body: AskRequest, service: ServiceDep, who: CallerDep, desk: DeskDep
+    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep
 ) -> AsyncIterator[ServerSentEvent]:
     held, step = "", 1  # the start of a tag cut between two chunks (stream.release), and its step
+    # what the model has written so far, checked before each chunk goes out (#53)
+    written, stopped = "", False
+    min_words = service.guardrails.leak_min_words
     try:
         started = time.monotonic()
-        key = await _cache_key(service, desk, who, body.question)
+        key = await _cache_key(service, desk, who, question)
         if (hit := await read_cached(service.redis, key)) is not None:
             yield _token(1, hit.answer, desk)
             yield ServerSentEvent(event="done", data=_served(hit, desk, started))
             return
+        runs = prompt_runs(desk.agent.system, min_words)
         run = watched(
-            lambda sink: _charged(
-                service, who, desk, lambda: _ask(desk, service, body.question, sink)
-            )
+            lambda sink: _charged(service, who, desk, lambda: _ask(desk, service, question, sink))
         )
         async with aclosing(run) as told:
             async for item in told:
                 if isinstance(item, TokenEvent):
+                    written += item.text
+                    if stopped or repeats(written, runs, min_words):
+                        held, stopped = "", True  # a copy of the prompt: no more tokens
+                        continue
                     text, held = release(held, item.text)
                     step = item.step
                     if text:
@@ -173,8 +204,15 @@ async def ask_streamed(
                     out = ErrorOut(message=UNAVAILABLE_MESSAGE, retry_after_s=retry_s)
                     yield ServerSentEvent(event="error", data=out)
                 else:
-                    await keep(service.redis, key, item, service.config.cache_ttl_s, service.clock())
-                    yield ServerSentEvent(event="done", data=response(item, desk))
+                    checked, withdrawn = _checked(item, desk, service)
+                    if stopped and not withdrawn:  # a copy in an earlier step: told, not cut
+                        checked = checked.model_copy(update={"answer": WITHDRAWN_ANSWER})
+                        withdrawn = True
+                    if not withdrawn:
+                        ttl_s = service.config.cache_ttl_s
+                        await keep(service.redis, key, checked, ttl_s, service.clock())
+                    done = response(checked, desk, withdrawn=withdrawn)
+                    yield ServerSentEvent(event="done", data=done)
     except Exception:
         logger.exception("stream of farmer %s failed", who.farmer)
         yield ServerSentEvent(event="error", data=ErrorOut())
@@ -196,7 +234,8 @@ async def confirm_action(
         ) from None
     if trace.stop_reason is StopReason.UNAVAILABLE:  # it acted: told, never refused with a 503
         _log_unavailable(trace, who)
-    return response(trace, desk)  # it acted: never kept
+    trace, withdrawn = _checked(trace, desk, service)
+    return response(trace, desk, withdrawn=withdrawn)  # it acted: never kept
 
 
 async def internal_error(request: Request, error: Exception) -> JSONResponse:
@@ -206,10 +245,24 @@ async def internal_error(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse(ErrorOut().model_dump(), status_code=500)
 
 
-def response(trace: Trace, desk: FarmerDesk) -> AskResponse:
+def response(trace: Trace, desk: FarmerDesk, *, withdrawn: bool = False) -> AskResponse:
     """The request's end as the farmer reads it: no answer while it awaits the farmer."""
     answer = None if trace.awaiting else farmer_text(trace, desk.identity)
-    return AskResponse.of(trace, answer)
+    return AskResponse.of(trace, answer, withdrawn=withdrawn)
+
+
+def _checked(trace: Trace, desk: FarmerDesk, service: Service) -> tuple[Trace, bool]:
+    """The trace with its answer checked by code (guardrails/output.py), and whether the
+    answer was withdrawn. The trace on disk keeps what the model wrote."""
+    if trace.answer is None:
+        return trace, False
+    min_words = service.guardrails.leak_min_words
+    checked = checked_answer(trace.answer, desk.agent.system, min_words)
+    if checked.withdrawn:
+        logger.warning(
+            "answer of request %s withdrawn: it repeats the system prompt", trace.request_id
+        )
+    return trace.model_copy(update={"answer": checked.text}), checked.withdrawn
 
 
 async def _admit(service: Service, who: Caller) -> None:

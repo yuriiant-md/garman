@@ -118,6 +118,7 @@ from src.agents.trace import (
     TraceStep,
     append_trace,
 )
+from src.guardrails.injection import InjectionRules
 from src.llm.calls import ModelCallError
 
 USABLE_FINISHES = frozenset({"end_turn", "tool_use"})  # any other stop cannot be acted on
@@ -214,6 +215,9 @@ class Agent:
     checkpointer: BaseCheckpointSaver[str] = field(default_factory=new_checkpointer)
     # how long and how many runs may wait there (the service); None: they wait until answered
     waiting: Waiting | None = None
+    # the injection rules a tool's result is read with (#53): one that fires reaches the model
+    # as data; None (stage 3 runs): results go as they are
+    guard: InjectionRules | None = None
     # one resume at a time: a double tap must find the question answered, not run the call twice.
     # An asyncio.Lock serves the one event loop it is first used on: the service has one
     resume_lock: asyncio.Lock = field(
@@ -525,7 +529,7 @@ class Agent:
         to_run = tuple(r for r, ok in zip(pending, may_run, strict=True) if ok)
         ran = iter(await self._execute(to_run))
         calls = tuple(
-            next(ran) if ok else self._held(request, state["blocked"])
+            self._screened(next(ran)) if ok else self._held(request, state["blocked"])
             for request, ok in zip(pending, may_run, strict=True)
         )
         last = state["steps"][-1].model_copy(update={"tool_calls": calls})
@@ -578,6 +582,15 @@ class Agent:
         """A call without a side effect always; one with it only after the farmer's yes."""
         tool = self._by_name().get(request.name)
         return tool is None or not tool.side_effect or request.id in approved
+
+    def _screened(self, call: ToolCall) -> ToolCall:
+        """A result that fires an injection rule, marked: tool_results_message hands it over as
+        data (#53). Never dropped: the farmer must hear of a clause that talks to the assistant.
+        An error is read too: a tool's exception may quote the document it failed on."""
+        if self.guard is None:
+            return call
+        signals = self.guard.signals(call.result if call.result is not None else call.error or "")
+        return call.model_copy(update={"injection_signals": signals}) if signals else call
 
     def _held(self, request: ToolRequest, blocked: Mapping[str, str]) -> ToolCall:
         """A call with a side effect that does not run: refused by its check, or not approved."""
@@ -654,9 +667,13 @@ class Agent:
         *,
         timed_out: bool,
     ) -> ToolCall:
-        def done(latency_s: float = waited, attempts: int = 0, **outcome: str) -> ToolCall:
-            if "error" in outcome:
-                outcome = {"error": _cut(outcome["error"])}
+        def done(
+            latency_s: float = waited,
+            attempts: int = 0,
+            *,
+            result: str | None = None,
+            error: str | None = None,
+        ) -> ToolCall:
             return ToolCall(
                 id=request.id,
                 name=request.name,
@@ -664,7 +681,8 @@ class Agent:
                 arguments=request.arguments,
                 attempts=attempts,
                 latency_s=latency_s,
-                **outcome,
+                result=result,
+                error=None if error is None else _cut(error),
             )
 
         if task is None:

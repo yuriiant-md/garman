@@ -61,6 +61,15 @@ def test_masks_phone_formats(phone):
     assert masked(f"Тел. {phone}, факс") == "Тел. [ТЕЛЕФОН], факс"
 
 
+@pytest.mark.parametrize(
+    "phone",
+    ["+380 50 123 45 67", "+380(50)123-45-67", "+380-50-123-45-67", "+380 (50) 123 45 67"],
+)
+def test_masks_a_plus_380_phone_without_a_cue(phone):
+    # a question or a log has no «тел.» before it (#53)
+    assert masked(f"Пишіть на {phone} увечері") == "Пишіть на [ТЕЛЕФОН] увечері"
+
+
 def test_masks_ten_digit_tax_number_but_keeps_eight_digit_company_code():
     text = "Код ЄДРПОУ 3063117114\nкод ЄДРПОУ 08562915"
 

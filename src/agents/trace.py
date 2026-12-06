@@ -37,6 +37,9 @@ class ToolCall(BaseModel):
     # tool, or a call abandoned at the turn's timeout
     attempts: int = Field(default=0, ge=0)
     latency_s: float = Field(ge=0)
+    # the injection rules the result fired (#53): the model got it opened by a note that it is
+    # data (guardrails/injection.py); `result` is what the tool gave, without the note
+    injection_signals: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _result_or_error(self) -> "ToolCall":

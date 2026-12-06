@@ -52,9 +52,12 @@ class AskResponse(BaseModel):
     cost_usd: float = Field(ge=0)
     latency_s: float = Field(ge=0)
     cached: bool = False  # from the answer cache (cache.py): no model call, nothing paid
+    # the model's answer failed the check of code (guardrails/output.py) and `answer` is the
+    # notice in its place: a stream's client replaces the tokens it has shown (#53)
+    withdrawn: bool = False
 
     @classmethod
-    def of(cls, trace: Trace, answer: str | None) -> Self:
+    def of(cls, trace: Trace, answer: str | None, *, withdrawn: bool = False) -> Self:
         return cls(
             request_id=trace.request_id,
             thread_id=trace.thread_id,
@@ -64,6 +67,7 @@ class AskResponse(BaseModel):
             steps=trace.usage.steps,
             cost_usd=trace.usage.cost_usd,
             latency_s=trace.latency_s,
+            withdrawn=withdrawn,
         )
 
 

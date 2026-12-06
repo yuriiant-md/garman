@@ -75,6 +75,8 @@ from src.extraction.run import (
     load_prices,
     model_provider,
 )
+from src.guardrails.config import Guardrails, load_guardrails
+from src.guardrails.log_masking import masked_logs
 from src.rag.answer_config import load_answer_config
 from src.rag.chunking import Chunk
 from src.rag.context import ContextSettings, Search
@@ -125,6 +127,8 @@ class Service:
     keys: ApiKeys
     trace_file: Path | None = None  # where each request's trace is appended
     clock: Callable[[], datetime] = field(default=utc_now)  # the limits' windows and days
+    # the injection rules for questions, the leak check of answers (#53)
+    guardrails: Guardrails = field(default_factory=load_guardrails)
 
     def desk(self, farmer: str) -> FarmerDesk:
         """The farmer's desk. A key of a farmer the service does not serve (no folder or no
@@ -168,6 +172,7 @@ class Settings:
     service: ServiceConfig  # configs/service.yaml
     keys: ApiKeys
     redis_url: str
+    guardrails: Guardrails  # configs/guardrails.yaml
 
 
 def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
@@ -188,6 +193,7 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         service=load_service_config(),
         keys=load_keys(environ),
         redis_url=environ.get("REDIS_URL") or REDIS_URL,  # REDIS_URL= of .env.example is empty
+        guardrails=load_guardrails(),
     )
 
 
@@ -227,6 +233,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     settings = load_settings()
     async with AsyncExitStack() as stack:
+        stack.enter_context(masked_logs())  # personal data out of every record while serving
         search = open_search(stack, settings)
         redis = await open_redis(stack, settings.redis_url)
         app.state.service = await open_service(stack, settings, search, redis)
@@ -314,6 +321,7 @@ async def open_service(
         config=settings.service,
         keys=settings.keys,
         trace_file=TRACES_DIR / f"{started}.jsonl",
+        guardrails=settings.guardrails,
     )
 
 
@@ -361,6 +369,7 @@ def farmer_desk(farmer: str, server_tools: tuple[AgentTool, ...], shared: Shared
         fallbacks=shared.fallbacks,
         model_faults=shared.model_faults,
         waiting=settings.service.waiting,
+        guard=settings.guardrails.injection,
     )
     folder = settings.contracts_root / farmer
     identity = load_identity(folder / IDENTITY_NAME)

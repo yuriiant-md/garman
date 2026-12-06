@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from src.agents.trace import ToolCall
 from src.extraction.anthropic_extractor import AnthropicConfig, OutputArgs
+from src.guardrails.injection import as_data
 from src.llm.calls import CallKind, ModelCallError, translate
 
 
@@ -266,11 +267,9 @@ def tool_results_message(calls: Sequence[ToolCall]) -> MessageParam:
 
 
 def _tool_result(call: ToolCall) -> ToolResultBlockParam:
+    content = call.error if call.error is not None else call.result or ""
+    if call.injection_signals:  # the model reads it as data, opened by a note of code (#53)
+        content = as_data(content, call.injection_signals)
     if call.error is not None:
-        return {
-            "type": "tool_result",
-            "tool_use_id": call.id,
-            "content": call.error,
-            "is_error": True,
-        }
-    return {"type": "tool_result", "tool_use_id": call.id, "content": call.result or ""}
+        return {"type": "tool_result", "tool_use_id": call.id, "content": content, "is_error": True}
+    return {"type": "tool_result", "tool_use_id": call.id, "content": content}

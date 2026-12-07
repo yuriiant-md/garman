@@ -9,7 +9,8 @@ those marks and the service's trace lines into numbers:
 - the stages (#54): the trace line the service wrote for the request, found by its trace id;
   `other` is what they leave of end to end: the service, the graph, the HTTP and the stream;
 - cost: the trace's request_cost_usd, scaled to 1000 requests. Embeddings (bge-m3) and the
-  rerank run locally: $0. The stage 2 judge is an offline eval, never part of a request.
+  rerank run locally: $0. The stage 2 judge is an offline eval, never part of a request;
+- the prompt cache (#57): the share of the prompt tokens read from it and written to it.
 
 The first request to a fresh service is cold (run 0): it loads what the warm ones find loaded,
 so it is shown apart and kept out of the percentiles. Only answered warm requests are in them; a
@@ -26,7 +27,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from src.agents.limits import StopReason
+from src.agents.limits import CACHE_READ_PRICE_FACTOR, CACHE_WRITE_PRICE_FACTOR, StopReason
 from src.agents.tasks import TASKS_PATH, TaskSet, load_tasks
 from src.agents.trace import StageTimings, Trace
 from src.extraction.metrics import percentile
@@ -211,6 +212,10 @@ class BenchRecord(_Frozen):
     cost_usd: float | None = None
     stages: StageTimings | None = None
     cached: bool = False  # from the answer cache: no model call, no trace line
+    # the prompt tokens of the request's own steps (#57): the uncached rest, written, read
+    input_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cache_read_tokens: int | None = None
 
     @property
     def other_s(self) -> float | None:
@@ -270,6 +275,9 @@ def record_of(run: int, question_id: str, timing: StreamTiming, trace: Trace | N
             "fallback_steps": sum(step.fallback_from is not None for step in steps),
             "cost_usd": trace.request_cost_usd,
             "stages": trace.stages,
+            "input_tokens": sum(step.input_tokens for step in steps),
+            "cache_write_tokens": sum(step.cache_write_tokens for step in steps),
+            "cache_read_tokens": sum(step.cache_read_tokens for step in steps),
         }
     )
 
@@ -336,6 +344,25 @@ def cost_summary(records: Sequence[BenchRecord]) -> CostSummary | None:
     return CostSummary(len(costs), mean, percentile(costs, 95), mean * COST_BATCH, total)
 
 
+@dataclass(frozen=True)
+class CacheShares:
+    """Of all prompt tokens of the answered warm requests: the shares read and written (#57)."""
+
+    read: float
+    written: float
+
+
+def cache_shares(records: Sequence[BenchRecord]) -> CacheShares | None:
+    """None when no answered warm request counted its prompt tokens."""
+    warm = [record for record in records if record.answered_warm]
+    read = sum(record.cache_read_tokens or 0 for record in warm)
+    written = sum(record.cache_write_tokens or 0 for record in warm)
+    prompt = read + written + sum(record.input_tokens or 0 for record in warm)
+    if prompt == 0:
+        return None
+    return CacheShares(read=read / prompt, written=written / prompt)
+
+
 # --- the table
 
 
@@ -356,6 +383,7 @@ def bench_markdown(records: Sequence[BenchRecord], runs: int, prices: tuple[floa
         *_cold_lines(cold),
         "",
         *_cost_lines(cost_summary(records), prices),
+        _cache_line(cache_shares(records)),
         "",
         _fallback_line(warm),
         _not_answered_line(warm),
@@ -411,6 +439,17 @@ def _cost_lines(cost: CostSummary | None, prices: tuple[float, float]) -> list[s
         f"- 1000 requests: ${cost.per_1000_usd:.2f}",
         f"- the bench spent ${cost.total_usd:.4f}",
     ]
+
+
+def _cache_line(shares: CacheShares | None) -> str:
+    """How much of the prompt the cache served: the lever of #57."""
+    if shares is None:
+        return "- prompt cache: no prompt tokens counted"
+    return (
+        f"- prompt tokens read from the prompt cache: {shares.read:.0%}, "
+        f"written to it: {shares.written:.0%} (a read costs {CACHE_READ_PRICE_FACTOR:g} of "
+        f"the input price, a write {CACHE_WRITE_PRICE_FACTOR:g})"
+    )
 
 
 def _fallback_line(warm: Sequence[BenchRecord]) -> str:

@@ -148,9 +148,23 @@ def test_ask_all_keeps_the_samples_of_a_run_broken_off(monkeypatch: pytest.Monke
     cold = BenchQuestion(id="b01", question="Закон?")
     questions = (BenchQuestion(id="t01", question="Договори?"),)
 
+    # flush 1 before the cold question, 2 before run 1, 3 before run 2: that one fails
     samples, broken = bench.ask_all(
-        client, FlakyStore(fails_at=2), "http://svc", "k", cold, questions, runs=3
+        client, FlakyStore(fails_at=3), "http://svc", "k", cold, questions, runs=3
     )
 
     assert [(s.run, s.question_id) for s in samples] == [(0, "b01"), (1, "t01")]
     assert broken is not None and "ConnectionError" in broken
+
+
+def test_the_cold_question_comes_after_a_flush_too() -> None:
+    # an answer cached by an earlier bench of the day would answer it in no time, for $0 (#57)
+    client, _ = client_of(httpx.Response(200, content=STREAM))
+    cold = BenchQuestion(id="b01", question="Закон?")
+
+    samples, broken = bench.ask_all(
+        client, FlakyStore(fails_at=1), "http://svc", "k", cold, (), runs=1
+    )
+
+    assert samples == []  # the flush failed before the cold question was asked
+    assert broken is not None

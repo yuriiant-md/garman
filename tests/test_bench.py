@@ -17,6 +17,7 @@ from src.observability.bench import (
     Mark,
     SseEvent,
     bench_markdown,
+    cache_shares,
     cost_summary,
     load_bench_set,
     parse_sse,
@@ -275,6 +276,45 @@ def test_record_of_joins_the_stream_and_its_trace() -> None:
     assert record.stop_reason is StopReason.ANSWERED
 
 
+def cached_trace() -> Trace:
+    """a_trace with step 1 writing the prompt to the cache and step 2 reading it (#57)."""
+    base = a_trace()
+    first, second = base.steps
+    steps = (
+        first.model_copy(update={"input_tokens": 100, "cache_write_tokens": 900}),
+        second.model_copy(update={"input_tokens": 200, "cache_read_tokens": 800}),
+    )
+    return base.model_copy(update={"steps": steps})
+
+
+def test_record_of_sums_the_prompt_tokens_of_its_steps_cached_or_not() -> None:
+    timing = stream_timing([Mark(4.0, "done", {"trace_id": "abc"})], end_s=4.1)
+
+    record = record_of(1, "t01", timing, cached_trace())
+
+    assert (record.input_tokens, record.cache_write_tokens, record.cache_read_tokens) == (
+        300,
+        900,
+        800,
+    )
+
+
+def test_the_cache_shares_are_of_all_prompt_tokens_of_answered_warm_requests() -> None:
+    timing = stream_timing([Mark(4.0, "done", {"trace_id": "abc"})], end_s=4.1)
+    warm = record_of(1, "t01", timing, cached_trace())
+    cold = record_of(0, "b01", timing, cached_trace()).model_copy(update={"cache_read_tokens": 0})
+
+    shares = cache_shares([warm, cold])
+
+    assert shares is not None
+    assert shares.read == pytest.approx(800 / 2000)
+    assert shares.written == pytest.approx(900 / 2000)
+
+
+def test_no_prompt_tokens_leave_no_cache_shares() -> None:
+    assert cache_shares([a_record()]) is None  # a record built without its trace's tokens
+
+
 def test_record_of_without_a_trace_keeps_the_timing_only() -> None:
     timing = stream_timing([Mark(0.5, "error", {})], end_s=0.6)
 
@@ -347,6 +387,16 @@ def test_bench_markdown_shows_cold_warm_cost_and_failures() -> None:
     assert "$5.00" in text  # 1000 requests at $0.005
     assert "$0.1 / $0.5" in text
     assert "t09" in text and "http_500" in text
+
+
+def test_bench_markdown_shows_how_much_of_the_prompt_came_from_the_cache() -> None:
+    timing = stream_timing([Mark(4.0, "done", {"trace_id": "abc"})], end_s=4.1)
+    records = [record_of(1, "t01", timing, cached_trace())]
+
+    text = bench_markdown(records, runs=1, prices=(0.1, 0.5))
+
+    assert "read from the prompt cache: 40%" in text
+    assert "written to it: 45%" in text
 
 
 # --- what counts as answered (review of #56)

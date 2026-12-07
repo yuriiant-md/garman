@@ -630,7 +630,7 @@ In `/metrics` the route is `/contracts`, and its seconds end with the `202`: the
 
 ## The benchmark of the service (stage 4)
 
-`make bench` (#56, paid: about $0.37 and 10 minutes) times the service as the farmer meets it. It starts the service itself (uvicorn, as `make serve`) with a key made for the run and its own Redis database (`redis://127.0.0.1:6379/14`, flushed before each run, so no answer comes from the cache), and asks the 22 questions of `configs/bench_questions.yaml` over `/ask/stream`: 14 one-turn tasks of stage 3 and 8 more (the law, the calculators, other clauses). The first request to the fresh service is the cold one and is shown apart; then `RUNS` runs (3). A 429 of the rate limit is waited out (`Retry-After`, up to 2 minutes) and is not a sample.
+`make bench` (#56, paid: about $0.37 and 10 minutes) times the service as the farmer meets it. It starts the service itself (uvicorn, as `make serve`) with a key made for the run and its own Redis database (`redis://127.0.0.1:6379/14`, flushed before the cold request and each run, so no answer comes from the cache), and asks the 22 questions of `configs/bench_questions.yaml` over `/ask/stream`: 14 one-turn tasks of stage 3 and 8 more (the law, the calculators, other clauses). The first request to the fresh service is the cold one and is shown apart; then `RUNS` runs (3). A 429 of the rate limit is waited out (`Retry-After`, up to 2 minutes) and is not a sample.
 
 ```bash
 make bench                                          # 1 cold + 3 × 22 requests
@@ -643,6 +643,8 @@ make bench RUNS=1 IDS=t01_contracts,t08_greeting    # a cheap check
 - A run broken off (Redis down, `Ctrl+C`) still writes the requests made so far, and exits with 1.
 
 The run of 07.12, `results/stage4/bench/2026-12-07T13-48-54/`: 66 of 66 answered, TTFT p50 5.0 s / p95 11.1 s, e2e p50 6.6 s / p95 14.6 s, $5.54 per 1000 requests. The rerank of the law questions is most of their wait; `REPORT.md`, stage 4.
+
+**Prompt caching (#57).** Every model call of the agent starts with the same ≈ 16K tokens (the tools, the prompt, the farmer's profile), so the request marks them for Anthropic's prompt cache (`src/agents/model.py`): the last tool, the system prompt and the end of the conversation. A token read from the cache costs 0.1 of the input price, a written one 1.25; the trace, `/metrics` (`garman_tokens_total{direction="cache_read"}`) and the bench's `table.md` show both. The same bench with the cache, `results/stage4/bench/2026-12-07T16-42-22/`: 93% of the prompt read from the cache, **$1.38 per 1000 requests (−75%)**, the same times and the same quality of the stage 3 tasks (pass^3 25 of 27); `REPORT.md`, stage 4.
 
 ## The service in Docker (stage 4)
 

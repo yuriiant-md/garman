@@ -17,10 +17,16 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError,
 
 from src.agents.faults import RetryPolicy
 from src.agents.profile import FactKey
+from src.extraction.metrics import TOKENS_PER_PRICE_UNIT
 from src.extraction.metrics import cost_usd as tokens_cost_usd
 from src.extraction.run import MODELS
 
 AGENT_CONFIG_PATH = Path("configs/agent.yaml")
+# The prompt cache (#57), 5-minute entries: a token written costs 1.25 of the input price, a
+# token read 0.1 (Anthropic's pricing page, checked 07.12.2026 for Haiku 5.5 and Haiku 4.5, the
+# agent's two models). Other models may differ: Sonnet 5.5 and Opus 5.5 read at 0.05.
+CACHE_WRITE_PRICE_FACTOR = 1.25
+CACHE_READ_PRICE_FACTOR = 0.1
 
 
 class StopReason(StrEnum):
@@ -155,28 +161,49 @@ def load_agent_config(path: Path = AGENT_CONFIG_PATH) -> AgentConfig:
 
 
 class Usage(BaseModel):
-    """What a run has spent so far. Immutable: each model call makes a new Usage."""
+    """What a run has spent so far. Immutable: each model call makes a new Usage.
+
+    With the prompt cache (#57) a call's prompt is three counts: the uncached rest
+    (input_tokens, as the API names it), what it wrote to the cache and what it read from it.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     steps: int = 0  # model calls made
-    input_tokens: int = 0
+    input_tokens: int = 0  # the prompt's uncached part
     output_tokens: int = 0
     cost_usd: float = 0.0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     @property
     def tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
+        """Every token of every call, cached or not: the limit must not grow with the cache."""
+        cached = self.cache_write_tokens + self.cache_read_tokens
+        return self.input_tokens + cached + self.output_tokens
 
     def add_call(
-        self, *, input_tokens: int, output_tokens: int, prices: tuple[float, float]
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        prices: tuple[float, float],
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
     ) -> "Usage":
         """This usage plus one model call; prices are USD per 1M input and output tokens."""
+        price_input = prices[0]
+        cached = (
+            cache_write_tokens * price_input * CACHE_WRITE_PRICE_FACTOR
+            + cache_read_tokens * price_input * CACHE_READ_PRICE_FACTOR
+        ) / TOKENS_PER_PRICE_UNIT
         return Usage(
             steps=self.steps + 1,
             input_tokens=self.input_tokens + input_tokens,
             output_tokens=self.output_tokens + output_tokens,
-            cost_usd=self.cost_usd + tokens_cost_usd(input_tokens, output_tokens, *prices),
+            cost_usd=self.cost_usd + tokens_cost_usd(input_tokens, output_tokens, *prices) + cached,
+            cache_write_tokens=self.cache_write_tokens + cache_write_tokens,
+            cache_read_tokens=self.cache_read_tokens + cache_read_tokens,
         )
 
 

@@ -7,7 +7,8 @@ It starts the service itself (uvicorn, as make serve does), so the first request
 one of a fresh process, and asks each question over /ask/stream as the farmer would, timing
 each event as it comes. The service gets its own key, made here and given only to the process
 it starts (GARMAN_API_KEYS of .env is not used), and its own Redis database, BENCH_REDIS_URL,
-flushed before each run: with the answer cache (#50) kept, runs 2 and 3 would time the cache.
+flushed before the cold question and each run: with the answer cache (#50) kept, a run would
+time the cache, not the model.
 A 429 of the rate limit is waited out (Retry-After) and asked again; it is not a sample.
 
 Then it reads the service's trace lines (data/traces/) by the trace ids of the answers and
@@ -226,10 +227,12 @@ def ask_all(
     runs: int,
 ) -> tuple[list[Sample], str | None]:
     """The cold question, then `runs` runs of `questions`, each after a flush of the bench's
-    Redis (the run before's limits, budget and answer cache). A Redis failure or a Ctrl+C ends
-    it early: the samples so far are returned, paid for, with the reason."""
+    Redis (the run before's limits, budget and answer cache). The cold one comes after a flush
+    too: an earlier bench of the same day left its answer cached. A Redis failure or a Ctrl+C
+    ends it early: the samples so far are returned, paid for, with the reason."""
     samples: list[Sample] = []
     try:
+        store.flushdb()
         samples = [sample(client, base, key, COLD_RUN, cold)]
         for run in range(1, runs + 1):
             store.flushdb()

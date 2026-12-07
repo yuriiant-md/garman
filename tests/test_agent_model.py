@@ -45,11 +45,22 @@ type Block = ThinkingBlock | TextBlock | ToolUseBlock
 pytestmark = pytest.mark.anyio
 
 
-def reply(*content: Block, stop_reason: str = "end_turn") -> SimpleNamespace:
+def reply(
+    *content: Block,
+    stop_reason: str = "end_turn",
+    cache_write: int | None = None,
+    cache_read: int | None = None,
+) -> SimpleNamespace:
+    """A reply as the SDK gives it; the cache fields are None when the request cached nothing."""
     return SimpleNamespace(
         content=list(content),
         stop_reason=stop_reason,
-        usage=SimpleNamespace(input_tokens=900, output_tokens=70),
+        usage=SimpleNamespace(
+            input_tokens=900,
+            output_tokens=70,
+            cache_creation_input_tokens=cache_write,
+            cache_read_input_tokens=cache_read,
+        ),
     )
 
 
@@ -154,11 +165,69 @@ async def test_the_request_lets_the_model_choose_a_tool_and_sets_the_effort() ->
 
     assert request["model"] == "claude-haiku-5-5"
     assert request["max_tokens"] == 8192
-    assert request["system"] == "Ти помічник фермера."
     assert request["messages"] == QUESTION
-    assert request["tools"] == [SEARCH_TOOL]
     assert request["tool_choice"] == {"type": "auto"}  # the agent decides, nothing is forced
     assert request["output_config"] == {"effort": "medium"}
+
+
+# --- the prompt cache (#57)
+
+EPHEMERAL = {"type": "ephemeral"}
+CLAUSE_TOOL = {
+    "name": "get_clause",
+    "description": "One clause of the farmer's contract.",
+    "input_schema": {"type": "object", "properties": {"clause": {"type": "string"}}},
+}
+
+
+async def test_the_last_tool_marks_the_end_of_the_tools_for_the_cache() -> None:
+    # tools come first in the prompt and are the same for every request: their own read point
+    tools = (SEARCH_TOOL, CLAUSE_TOOL)
+
+    _, client = await call(reply(SAY), tools=tools)
+
+    assert client.calls[0]["tools"] == [SEARCH_TOOL, {**CLAUSE_TOOL, "cache_control": EPHEMERAL}]
+    assert "cache_control" not in CLAUSE_TOOL  # the caller's spec is left as it was
+
+
+async def test_the_system_prompt_is_one_block_marked_for_the_cache() -> None:
+    # the prompt with the farmer's profile changes rarely: the next request of the farmer reads it
+    _, client = await call(reply(SAY))
+
+    assert client.calls[0]["system"] == [
+        {"type": "text", "text": "Ти помічник фермера.", "cache_control": EPHEMERAL}
+    ]
+
+
+async def test_the_conversation_is_cached_up_to_its_end_for_the_next_step() -> None:
+    # the top-level mark moves with the conversation: step 2 reads what step 1 sent
+    _, client = await call(reply(SAY))
+
+    assert client.calls[0]["cache_control"] == EPHEMERAL
+
+
+async def test_a_call_without_tools_caches_nothing() -> None:
+    # the dialogue's summary: written once, never read again, so a cache write would only cost
+    _, client = await call(reply(SAY), tools=())
+
+    assert client.calls[0]["system"] == "Ти помічник фермера."
+    assert "cache_control" not in client.calls[0]
+
+
+async def test_the_turn_counts_the_tokens_written_to_and_read_from_the_cache() -> None:
+    turn, _ = await call(reply(SAY, cache_write=1500, cache_read=16_000))
+
+    assert (turn.input_tokens, turn.cache_write_tokens, turn.cache_read_tokens) == (
+        900,
+        1500,
+        16_000,
+    )
+
+
+async def test_a_reply_with_no_cache_fields_counts_zero_cached_tokens() -> None:
+    turn, _ = await call(reply(SAY))
+
+    assert (turn.cache_write_tokens, turn.cache_read_tokens) == (0, 0)
 
 
 async def test_without_an_effort_the_request_sends_no_output_config() -> None:
@@ -276,6 +345,15 @@ async def test_a_streamed_call_sends_the_same_request_and_makes_the_same_turn() 
 
     assert stream_client.calls == plain_client.calls
     assert replace(turn, latency_s=0) == replace(plain, latency_s=0)
+
+
+async def test_a_streamed_call_counts_the_cached_tokens_of_its_final_message() -> None:
+    client = FakeClient(reply(SAY, cache_write=300, cache_read=16_000), chunks=("Шукаю ",))
+
+    turn = await streamed(client, [])
+
+    assert (turn.cache_write_tokens, turn.cache_read_tokens) == (300, 16_000)
+    assert client.calls[0]["cache_control"] == EPHEMERAL
 
 
 async def test_without_a_text_sink_the_call_is_not_streamed() -> None:

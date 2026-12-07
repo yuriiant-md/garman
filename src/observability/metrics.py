@@ -111,7 +111,10 @@ class Metrics:
             "garman_runs", "Agent runs by how they ended", ["outcome"], registry=registry
         )
         self.tokens = Counter(
-            "garman_tokens", "Model tokens", ["model", "direction"], registry=registry
+            "garman_tokens",
+            "Model tokens; input: the uncached prompt, cache_write and cache_read: the rest",
+            ["model", "direction"],
+            registry=registry,
         )
         self.cost = Counter("garman_cost_usd", "Model cost, USD", ["model"], registry=registry)
         self.cache_hits = Counter(
@@ -143,9 +146,11 @@ class Metrics:
         """What one run of the agent did: only its own steps, for a /confirm too."""
         self.runs.labels(outcome=run_outcome(trace)).inc()
         for step in trace.own_steps:
-            self._spent(
-                step.model or trace.model, step.input_tokens, step.output_tokens, step.cost_usd
-            )
+            model = step.model or trace.model
+            self._spent(model, step.input_tokens, step.output_tokens, step.cost_usd)
+            # the prompt cache (#57): reads near zero on a warm service mean it broke
+            self.tokens.labels(model=model, direction="cache_write").inc(step.cache_write_tokens)
+            self.tokens.labels(model=model, direction="cache_read").inc(step.cache_read_tokens)
             blocked = sum(1 for call in step.tool_calls if call.injection_signals)
             self.guardrail_blocks.labels(check="tool_result").inc(blocked)
         summary = trace.summary

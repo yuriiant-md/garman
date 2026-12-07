@@ -18,6 +18,18 @@ Given `on_text`, the call is streamed (messages.stream): the service shows the f
 as the model writes it, and a cancelled call closes the stream, so the model stops writing for a
 farmer who has gone. Without it the call is one messages.create, as the CLI runs of stage 3 were
 measured with. Both make the same ModelTurn from the same request.
+
+A call with tools uses the prompt cache (#57), three marks of the four the API allows. The cache
+is a prefix match in the order tools, system, messages, so each mark ends a part that changes
+less often than what follows it:
+- the last tool: the tools are the same for every request and farmer (most of the ≈ 16K tokens
+  every call starts with);
+- the system prompt with the farmer's profile and corrections: the same for the farmer's next
+  request, while the profile does not change;
+- the conversation's end (the top-level mark, which the API moves along): the next step of the
+  run reads all the steps before it.
+An entry lives 5 minutes after its last read. A read costs 0.1 of the input price, a write 1.25
+(limits.py), and input_tokens counts only the uncached rest of the prompt.
 """
 
 import time
@@ -27,10 +39,12 @@ from typing import NotRequired, Protocol, TypedDict, cast
 
 import anthropic
 from anthropic.types import (
+    CacheControlEphemeralParam,
     ContentBlockParam,
     Message,
     MessageParam,
     OutputConfigParam,
+    TextBlockParam,
     ToolChoiceAutoParam,
     ToolParam,
     ToolResultBlockParam,
@@ -89,13 +103,9 @@ class ModelTurn:
     # The reply as it goes back in the next request. Claude Haiku 5.5 always thinks, and its
     # thinking blocks must be sent back unchanged, so this is the whole content, not the text.
     assistant_message: MessageParam
-
-
-class ToolingArgs(TypedDict, total=False):
-    """tools and tool_choice go into the request only with a tool: the API refuses one alone."""
-
-    tools: Sequence[ToolParam]
-    tool_choice: ToolChoiceAutoParam
+    # the prompt cache (#57): input_tokens is only the uncached rest of the prompt
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 class RequestArgs(TypedDict):
@@ -103,11 +113,12 @@ class RequestArgs(TypedDict):
 
     model: str
     max_tokens: int
-    system: str
+    system: str | Sequence[TextBlockParam]
     messages: Sequence[MessageParam]
     tools: NotRequired[Sequence[ToolParam]]
     tool_choice: NotRequired[ToolChoiceAutoParam]
     output_config: NotRequired[OutputConfigParam]
+    cache_control: NotRequired[CacheControlEphemeralParam]  # the conversation's moving mark
 
 
 type TextSink = Callable[[str], None]  # takes the reply's text as it comes, chunk by chunk
@@ -133,6 +144,17 @@ class ModelChoice:
     prices: tuple[float, float]  # USD per 1M input and output tokens
     # the request's cost limit while this model thinks; None: the agent's own (limits.py)
     max_cost_usd: float | None = None
+
+
+EPHEMERAL: CacheControlEphemeralParam = {"type": "ephemeral"}  # the 5-minute prompt cache
+
+
+def cached_tools(tools: Sequence[ToolParam]) -> list[ToolParam]:
+    """The tools with a cache mark on the last one: they come first in the prompt and are the
+    same for every request, so this mark is a read point every request shares. A copy: the
+    caller's specs stay unmarked."""
+    *rest, last = tools
+    return [*rest, {**last, "cache_control": EPHEMERAL}]
 
 
 THINKING_BLOCKS = frozenset({"thinking", "redacted_thinking"})
@@ -188,18 +210,23 @@ class AnthropicChatModel:
         effort: OutputArgs = (
             {"output_config": {"effort": self.config.effort}} if self.config.effort else {}
         )
-        # with no tools (the dialogue's summary) the call only writes text
-        tooling: ToolingArgs = {}
-        if tools:
-            tooling = {"tools": tools, "tool_choice": {"type": "auto"}}
         request: RequestArgs = {
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
             "system": system,
             "messages": messages,
-            **tooling,
             **effort,
         }
+        # with no tools (the dialogue's summary) the call only writes text, and caches nothing:
+        # it is made once, so a cache write would be paid and never read
+        if tools:
+            request = {
+                **request,
+                "tools": cached_tools(tools),
+                "tool_choice": {"type": "auto"},
+                "system": [{"type": "text", "text": system, "cache_control": EPHEMERAL}],
+                "cache_control": EPHEMERAL,
+            }
         started = time.perf_counter()
         try:
             if on_text is None:
@@ -229,6 +256,9 @@ def _turn(response: Message, *, latency_s: float) -> ModelTurn:
         ),
         input_tokens=response.usage.input_tokens,
         output_tokens=response.usage.output_tokens,
+        # None when the request cached nothing
+        cache_write_tokens=response.usage.cache_creation_input_tokens or 0,
+        cache_read_tokens=response.usage.cache_read_input_tokens or 0,
         latency_s=latency_s,
         finish=response.stop_reason or "unknown",
         # every block as plain JSON, unchanged: thinking must go back with its signature, and

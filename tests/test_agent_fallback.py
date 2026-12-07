@@ -100,6 +100,20 @@ async def test_the_fallback_answers_when_the_main_model_is_down(error: ModelCall
     assert len(main.requests) == 1 and len(fallback.requests) == 1
 
 
+async def test_a_fallback_step_pays_its_cached_tokens_at_its_own_prices() -> None:
+    # the two models share no cache: the fallback's first call writes the prompt anew (#57)
+    cached = replace(turn("Через 5 днів."), cache_write_tokens=1000, cache_read_tokens=2000)
+    main, fallback = FakeModel(OVERLOADED), FakeModel(cached)
+
+    trace = await with_fallback(main, fallback).run("Коли мені заплатять?")
+
+    step = trace.steps[0]
+    assert step.fallback_from is not None
+    assert (step.cache_write_tokens, step.cache_read_tokens) == (1000, 2000)
+    # (100 * 10 + 20 * 50 + 1000 * 10 * 1.25 + 2000 * 10 * 0.1) / 1M
+    assert step.cost_usd == pytest.approx(0.0165)
+
+
 async def test_each_step_names_the_model_that_made_it() -> None:
     main = FakeModel(turn("", ask(query="x")), OVERLOADED)
     fallback = FakeModel(turn("Знайшов."))

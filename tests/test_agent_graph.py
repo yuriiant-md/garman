@@ -2,6 +2,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -106,6 +107,19 @@ async def test_a_direct_answer_ends_the_run_as_answered_with_one_step_and_its_co
     assert trace.usage.steps == 1
     assert trace.usage.cost_usd == pytest.approx((100 * 1 + 20 * 5) / 1_000_000)
     assert trace.steps[0].cost_usd == pytest.approx(trace.usage.cost_usd)
+
+
+async def test_a_step_keeps_its_cached_tokens_and_pays_the_cache_rates_for_them() -> None:
+    cached = replace(turn("Через 5 днів [S1]."), cache_write_tokens=400, cache_read_tokens=8000)
+    model = FakeModel(cached)
+
+    trace = await make_agent(model).run("Коли мені заплатять?")
+
+    step = trace.steps[0]
+    assert (step.input_tokens, step.cache_write_tokens, step.cache_read_tokens) == (100, 400, 8000)
+    # (100 * 1 + 20 * 5 + 400 * 1.25 + 8000 * 0.1) / 1M
+    assert step.cost_usd == pytest.approx(0.0015)
+    assert trace.usage.tokens == 100 + 20 + 400 + 8000
 
 
 async def test_the_trace_names_the_model_and_the_version_of_the_prompt() -> None:

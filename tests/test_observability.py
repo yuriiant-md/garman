@@ -243,6 +243,18 @@ def test_a_run_counts_its_outcome_tokens_cost_stages_and_blocked_results() -> No
     assert value(metrics, "garman_provider_errors_total", kind="5xx") == 0
 
 
+def test_the_tokens_of_the_prompt_cache_are_counted_apart() -> None:
+    # the standing check of #57: reads near zero on a warm service mean the cache broke
+    cached = step(1, 1.0).model_copy(update={"cache_write_tokens": 300, "cache_read_tokens": 9000})
+    metrics = Metrics()
+
+    metrics.run_done(trace(cached), stage_timings(trace(cached), StageClock()))
+
+    assert value(metrics, "garman_tokens_total", model="haiku-5.5", direction="input") == 100
+    assert value(metrics, "garman_tokens_total", model="haiku-5.5", direction="cache_write") == 300
+    assert value(metrics, "garman_tokens_total", model="haiku-5.5", direction="cache_read") == 9000
+
+
 def test_a_fallback_run_counts_the_main_models_failure() -> None:
     metrics = Metrics()
     done = trace(step(1, 1.0, model="haiku-4.5", fallback_from=DOWN))

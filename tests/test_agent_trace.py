@@ -70,6 +70,36 @@ def test_a_tool_call_written_before_tool_versions_still_reads() -> None:
     assert call.tool_version is None
 
 
+def test_a_step_and_a_usage_written_before_the_prompt_cache_still_read() -> None:
+    # trace lines and checkpoints of before #57 have no cache fields: they read as none cached
+    step = TraceStep.model_validate_json(
+        '{"step": 1, "input_tokens": 16000, "output_tokens": 90, "cost_usd": 0.002,'
+        ' "latency_s": 2.0}'
+    )
+    usage = Usage.model_validate_json(
+        '{"steps": 1, "input_tokens": 16000, "output_tokens": 90, "cost_usd": 0.002}'
+    )
+
+    assert (step.cache_write_tokens, step.cache_read_tokens) == (0, 0)
+    assert usage.tokens == 16_090
+
+
+def test_a_continuation_costs_only_its_own_steps_cached_tokens_included() -> None:
+    # /confirm: what the thread had spent before is taken off, the cache's part with it (#57)
+    before = Usage().add_call(
+        input_tokens=500, output_tokens=50, cache_write_tokens=16_000, prices=(0.1, 0.5)
+    )
+    after = before.add_call(
+        input_tokens=300, output_tokens=40, cache_read_tokens=16_500, prices=(0.1, 0.5)
+    )
+    trace = make_trace(StopReason.ANSWERED).model_copy(
+        update={"usage": after, "usage_before": before, "summary": None}
+    )
+
+    # (300 * 0.1 + 40 * 0.5 + 16 500 * 0.1 * 0.1) / 1M
+    assert trace.request_cost_usd == pytest.approx(0.000215)
+
+
 @pytest.mark.parametrize("result, error", [(None, None), ("S1", "timeout")])
 def test_a_tool_call_needs_exactly_one_of_result_and_error(
     result: str | None, error: str | None
@@ -125,6 +155,8 @@ def test_a_trace_line_shows_the_stop_reason_the_usage_and_every_tool_argument(
         "input_tokens": 2000,
         "output_tokens": 210,
         "cost_usd": 0.0003,
+        "cache_write_tokens": 0,  # the prompt cache (#57)
+        "cache_read_tokens": 0,
     }
     assert line["steps"][0]["tool_calls"][0]["arguments"] == {
         "query": "строк оплати",

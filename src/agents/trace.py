@@ -54,6 +54,7 @@ class TraceStep(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     step: int = Field(ge=1)
+    # the prompt's uncached part since #57 (the whole prompt before): add the cache_* fields
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     cost_usd: float = Field(ge=0)
@@ -66,6 +67,9 @@ class TraceStep(BaseModel):
     # why this step went to the fallback: the failure of the model before it (#52); None when
     # the step's model made it at the first try. The failed call's tokens are not in usage.
     fallback_from: str | None = None
+    # the prompt cache (#57): input_tokens is only the uncached rest; 0 in older traces
+    cache_write_tokens: int = Field(default=0, ge=0)
+    cache_read_tokens: int = Field(default=0, ge=0)
 
 
 class PendingAction(BaseModel):

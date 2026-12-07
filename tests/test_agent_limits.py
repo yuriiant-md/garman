@@ -175,6 +175,35 @@ def test_a_model_call_adds_one_step_its_tokens_and_their_cost() -> None:
     assert usage.cost_usd == pytest.approx(0.002)  # (1000 * 1 + 200 * 5) / 1M
 
 
+def test_cached_input_is_priced_at_the_cache_rates_of_its_input_price() -> None:
+    # Anthropic, 5-minute cache: a write costs 1.25 of the input price, a read 0.1 (#57)
+    usage = Usage().add_call(
+        input_tokens=1000,
+        output_tokens=200,
+        cache_write_tokens=10_000,
+        cache_read_tokens=100_000,
+        prices=PRICES,
+    )
+
+    assert (usage.cache_write_tokens, usage.cache_read_tokens) == (10_000, 100_000)
+    # (1000 * 1 + 200 * 5 + 10 000 * 1.25 + 100 000 * 0.1) / 1M
+    assert usage.cost_usd == pytest.approx(0.0245)
+
+
+def test_the_token_budget_counts_cached_input_too() -> None:
+    # the API's input_tokens is only the uncached rest: the limit must not grow with the cache
+    usage = Usage().add_call(
+        input_tokens=100,
+        output_tokens=50,
+        cache_write_tokens=300,
+        cache_read_tokens=600,
+        prices=PRICES,
+    )
+
+    assert usage.tokens == 1050
+    assert stop_reason(usage, LIMITS, elapsed_s=0) == StopReason.BUDGET
+
+
 def test_adding_a_call_returns_a_new_usage_and_keeps_the_old_one() -> None:
     before = Usage()
 

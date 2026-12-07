@@ -498,12 +498,18 @@ class Agent:
         fallback_from: str | None = None,
     ) -> Update:
         usage = state["usage"].add_call(
-            input_tokens=turn.input_tokens, output_tokens=turn.output_tokens, prices=choice.prices
+            input_tokens=turn.input_tokens,
+            output_tokens=turn.output_tokens,
+            prices=choice.prices,
+            cache_write_tokens=turn.cache_write_tokens,
+            cache_read_tokens=turn.cache_read_tokens,
         )
         step = TraceStep(
             step=usage.steps,
             input_tokens=turn.input_tokens,
             output_tokens=turn.output_tokens,
+            cache_write_tokens=turn.cache_write_tokens,
+            cache_read_tokens=turn.cache_read_tokens,
             cost_usd=usage.cost_usd - state["usage"].cost_usd,
             latency_s=turn.latency_s,
             text=turn.text,

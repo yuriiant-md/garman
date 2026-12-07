@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Гарман</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <p class="visually-hidden" id="announce" role="status"></p>
+
+  <main class="login" id="login">
+    <form class="login__card" id="login-form" novalidate>
+      <img class="login__mark" src="/static/favicon.svg" alt="" width="48" height="48">
+      <h1 class="login__title">Гарман</h1>
+      <p class="login__lead">Помічник фермера з договорами</p>
+      <label class="visually-hidden" for="api-key">Ключ доступу</label>
+      <input class="field" id="api-key" name="api-key" type="password" autocomplete="off"
+        spellcheck="false" placeholder="Ключ доступу" required>
+      <button class="button button--primary button--wide" type="submit" id="login-button">
+        Увійти
+      </button>
+      <p class="login__problem" id="login-problem" role="alert"></p>
+    </form>
+  </main>
+
+  <div class="app" id="app" hidden>
+    <header class="bar">
+      <div class="bar__brand">
+        <img src="/static/favicon.svg" alt="" width="28" height="28">
+        <span>Гарман</span>
+      </div>
+      <button class="icon-button" type="button" id="sign-out" aria-label="Вийти" title="Вийти">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/>
+        </svg>
+      </button>
+    </header>
+
+    <section class="thread" id="thread" aria-label="Розмова">
+      <div class="welcome" id="welcome">
+        <h2 class="welcome__title">Що перевірити в договорі?</h2>
+        <div class="welcome__samples" role="group" aria-label="Приклади питань">
+          <button type="button" class="chip" data-sample>Які в мене договори?</button>
+          <button type="button" class="chip" data-sample>Які штрафи за недопоставку?</button>
+          <button type="button" class="chip" data-sample>Коли трейдер має заплатити?</button>
+          <button type="button" class="chip" data-sample>Яка чиста ціна за тонну?</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="dock">
+      <form class="composer" id="ask-form" novalidate>
+        <label class="icon-button composer__attach" for="contract-file" title="Додати договір (PDF)">
+          <span class="visually-hidden">Додати договір (PDF)</span>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2L9.8 17a1.8 1.8 0 0 1-2.6-2.6L15 6.6"/>
+          </svg>
+        </label>
+        <input class="visually-hidden" id="contract-file" type="file" accept="application/pdf,.pdf">
+        <label class="visually-hidden" for="question">Ваше питання</label>
+        <textarea id="question" name="question" rows="1" maxlength="2000" required
+          placeholder="Запитайте про договір"></textarea>
+        <button class="send" type="submit" id="ask-button" aria-label="Надіслати" disabled>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M12 19V5M5 12l7-7 7 7"/>
+          </svg>
+        </button>
+      </form>
+      <p class="dock__note">Гарман може помилятися. Це не юридична порада.</p>
+    </footer>
+  </div>
+
+  <template id="turn-template">
+    <article class="turn">
+      <p class="turn__question"></p>
+      <details class="turn__steps">
+        <summary class="turn__status"></summary>
+        <ol class="turn__log" aria-label="Хід роботи"></ol>
+      </details>
+      <div class="turn__answer"></div>
+      <div class="turn__confirm" role="group" aria-label="Потрібна ваша згода" hidden>
+        <ul class="turn__actions"></ul>
+        <div class="turn__buttons">
+          <button type="button" class="button button--primary" data-approved="true">Так</button>
+          <button type="button" class="button" data-approved="false">Ні</button>
+        </div>
+      </div>
+      <p class="turn__problem" role="alert" hidden></p>
+      <p class="turn__meta"></p>
+    </article>
+  </template>
+
+  <template id="file-template">
+    <article class="file">
+      <svg class="file__icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/>
+      </svg>
+      <div class="file__body">
+        <p class="file__name"></p>
+        <p class="file__status"></p>
+        <div class="file__track"><span class="file__fill"></span></div>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

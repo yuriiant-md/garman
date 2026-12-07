@@ -17,6 +17,8 @@
 - POST /contracts: a contract PDF for the farmer's shelf (#55), a 202 with its job once the file
   is saved; the job reads it after the reply (uploads.py). GET /jobs/{job_id}: how far it got.
   The key is checked on both, but polling a job is not counted against the rate limit.
+- GET /: the demo page (#59, static/): plain HTML and JS that calls the routes above with the
+  key the farmer types, as curl or a later bot would; served without a key.
 
 Before any of it, a POST's body is weighed by its headers (body_limit.py): over its route's size
 a 413, an upload without a known key a 401, before a byte of the body is read.
@@ -66,6 +68,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Annotated, cast
 from uuid import uuid4
 
@@ -84,9 +87,10 @@ from fastapi import (
     status,
 )
 from fastapi import Path as PathParam
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from fastapi.sse import EventSourceResponse, ServerSentEvent
+from fastapi.staticfiles import StaticFiles
 from redis.exceptions import RedisError
 
 from src.agents.conversation import ask, farmer_text, memory_context
@@ -118,6 +122,17 @@ from src.observability.middleware import TRACE_HEADER, TRACE_STATE, ObservedRequ
 from src.observability.stages import StageClock, current_scope, stage_timings, timed
 from src.servers.contract_access import ID_PATTERN
 
+STATIC_DIR = Path(__file__).parent / "static"  # the demo page (#59) and its files
+# the page runs only its own files: no inline code, nothing from another host, never in a frame.
+# Only the page is a document: its files under /static are loaded by it, so they need none.
+PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
 UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
 REFUSED_MESSAGE = (
@@ -210,6 +225,8 @@ def create_app() -> FastAPI:
     app.add_api_route("/contracts", upload_contract, methods=["POST"], status_code=202)
     app.add_api_route("/jobs/{job_id}", job_status, methods=["GET"])
     app.add_api_route("/metrics", metrics_page, methods=["GET"], include_in_schema=False)
+    app.add_api_route("/", demo_page, methods=["GET", "HEAD"], include_in_schema=False)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     app.add_exception_handler(Exception, internal_error)
     routes = frozenset(getattr(route, "path", "") for route in app.routes)
     # added first, so it runs inside ObservedRequests: its refusals have a trace id and count
@@ -419,6 +436,11 @@ async def internal_error(request: Request, error: Exception) -> JSONResponse:
     )
     headers = {TRACE_HEADER: trace_id} if trace_id else None
     return JSONResponse(ErrorOut().model_dump(), status_code=500, headers=headers)
+
+
+async def demo_page() -> FileResponse:
+    """The demo page: no key, no service; what it asks goes through the public routes."""
+    return FileResponse(STATIC_DIR / "index.html", headers=PAGE_HEADERS)
 
 
 async def metrics_page(service: ServiceDep, metrics: MetricsDep) -> Response:

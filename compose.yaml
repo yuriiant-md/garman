@@ -87,7 +87,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"  # only this machine; a public deploy is #60
     volumes:
-      - farmers:/app/data/raw/farmers:ro  # the server only reads the contracts
+      # not read-only: POST /contracts files an uploaded PDF on the farmer's shelf (#55)
+      - farmers:/app/data/raw/farmers
       - models:/home/garman/.cache/fastembed
       - memory:/app/data/memory  # the farmers' profiles and corrections
       - outbox:/app/data/outbox  # the reminders the agent saves

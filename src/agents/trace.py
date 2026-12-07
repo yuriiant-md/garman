@@ -118,11 +118,22 @@ class Trace(BaseModel):
     paused_s: float = Field(default=0, ge=0)  # the farmer deciding; not in latency_s nor limits
     latency_s: float = Field(ge=0)  # the whole request so far, the pauses left out
     summary: SummaryCall | None = None  # the dialogue's summary made before this request
+    # what the thread had spent when this request took it up again (a yes or a no to
+    # `awaiting`); None for a new question, and in the traces written before it was kept
+    usage_before: Usage | None = None
 
     @property
     def cost_usd(self) -> float:
-        """What the request cost: its model calls, and the summary made before it."""
+        """What the thread cost so far: its model calls, and the summary made before it."""
         return self.usage.cost_usd + (self.summary.cost_usd if self.summary else 0.0)
+
+    @property
+    def request_cost_usd(self) -> float:
+        """What this line's request alone cost: a continuation leaves out what the thread
+        spent before it, the summary too, as the request before it has paid that."""
+        if self.usage_before is None:
+            return self.cost_usd
+        return self.usage.cost_usd - self.usage_before.cost_usd
 
     @model_validator(mode="after")
     def _awaiting_only_when_stopped_for_it(self) -> "Trace":

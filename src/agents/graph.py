@@ -271,7 +271,8 @@ class Agent:
             raise TypeError(f"approved must be a bool, not {type(approved).__name__}")
         async with self.resume_lock:
             await self._forget_stale(room=0)  # a question past its time is no longer asked
-            waiting = (await self._graph().aget_state(self._config(thread_id))).interrupts
+            paused = await self._graph().aget_state(self._config(thread_id))
+            waiting = paused.interrupts
             if not waiting:  # answered already (a second tap on «так») or unknown
                 raise NothingToConfirm(f"thread {thread_id}: no action waits for a confirmation")
             question = waiting[0].value
@@ -281,7 +282,16 @@ class Agent:
                 "shown": [action.call_id for action in question["actions"]],
                 "paused_s": max(0.0, self.clock() - question["asked_s"]),
             }
-            return await self._invoke(thread_id, Command(resume=answer), trace_file, on_event)
+            return await self._invoke(
+                thread_id,
+                Command(resume=answer),
+                trace_file,
+                on_event,
+                # paid by the request that asked. One cancelled after its steps were kept, then
+                # paused again, paid only its hold: the next charge counts those steps again,
+                # so a key may be overcharged, never undercharged.
+                usage_before=paused.values["usage"],
+            )
 
     async def _invoke(
         self,
@@ -289,6 +299,8 @@ class Agent:
         given: AgentState | Command[str],
         trace_file: Path | None,
         on_event: EventSink | None,
+        *,
+        usage_before: Usage | None = None,
     ) -> Trace:
         started_at = datetime.now().astimezone()
         state = await self._graph().ainvoke(
@@ -314,6 +326,7 @@ class Agent:
             paused_s=state["paused_s"],
             latency_s=self.clock() - state["started_s"] - state["paused_s"],
             summary=state["summary"],
+            usage_before=usage_before,
         )
         if not awaiting:  # nothing more to resume: the checkpoint would only keep memory
             await self.checkpointer.adelete_thread(thread_id)

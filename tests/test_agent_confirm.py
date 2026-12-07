@@ -530,6 +530,24 @@ async def test_the_run_and_its_continuation_are_two_lines_of_one_thread(
     assert second.question == "Нагадай про оплату"
 
 
+async def test_the_continuation_knows_what_the_thread_spent_before_it(
+    reminder_tool: AgentTool,
+) -> None:
+    agent = make_agent(asks_to_remind(remind()), reminder_tool)
+    summary = SummaryCall(prompt_version="v1", folded_turns=2, cost_usd=0.0003)
+    waiting = await agent.run("Нагадай про оплату 15 грудня", summary=summary)
+
+    trace = await agent.resume(waiting.thread_id, approved=True)
+
+    # a new question pays for itself and the summary made for it
+    assert waiting.usage_before is None
+    assert waiting.request_cost_usd == waiting.cost_usd
+    # the continuation pays only for what it did: the run before it has paid the rest
+    assert trace.usage_before == waiting.usage
+    assert trace.request_cost_usd == pytest.approx(trace.usage.cost_usd - waiting.usage.cost_usd)
+    assert waiting.request_cost_usd + trace.request_cost_usd == pytest.approx(trace.cost_usd)
+
+
 def test_a_trace_awaits_a_confirmation_only_when_it_stopped_for_one() -> None:
     action = PendingAction(call_id="r1", tool="save_reminder", tool_version="v1", arguments={})
     fields: dict[str, object] = {

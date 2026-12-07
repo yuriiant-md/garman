@@ -305,7 +305,7 @@ def _log_unavailable(trace: Trace, who: Caller) -> None:
         "every model down, request %s of farmer %s after %.4f USD: %s",
         trace.request_id,
         who.farmer,
-        trace.cost_usd,
+        trace.request_cost_usd,
         trace.error,
     )
 
@@ -332,7 +332,8 @@ async def _charged(
     service: Service, who: Caller, desk: FarmerDesk, run: Callable[[], Awaitable[Trace]]
 ) -> Trace:
     """`run`, paid by the key: its most cost held before it, the rest given back at its end
-    (limits.py). Cancelled mid-way, it keeps the hold; raising, it gets the hold back."""
+    (limits.py). Cancelled mid-way, it keeps the hold; raising, it gets the hold back.
+    A yes or a no pays only for what it ran: the question before it has paid the rest."""
     held, at = desk.agent.limits.max_cost_usd, service.clock()
     await _charge(service, who, held, at)
     try:
@@ -341,7 +342,7 @@ async def _charged(
         await _charge(service, who, -held, at)
         raise
     with anyio.CancelScope(shield=True):  # a farmer leaving now must not cost the whole hold
-        await _charge(service, who, trace.cost_usd - held, at)
+        await _charge(service, who, trace.request_cost_usd - held, at)
     return trace
 
 

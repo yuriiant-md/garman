@@ -745,9 +745,34 @@ async def test_a_confirmation_is_charged_and_never_cached(
             await client.post("/confirm", json={"thread_id": asked["thread_id"], "approved": True})
         ).json()
 
+    # the thread is paid once: the question's part by /ask, the rest by /confirm. The cost a
+    # line tells is the thread's so far, so the two lines' costs are not added up.
     [day] = await redis.keys("budget:*")
-    assert float(await redis.get(day)) == pytest.approx(asked["cost_usd"] + done["cost_usd"])
+    assert asked["cost_usd"] < done["cost_usd"]
+    assert float(await redis.get(day)) == pytest.approx(done["cost_usd"])
     assert await redis.keys("answer:*") == []
+
+
+async def test_two_pauses_of_one_thread_are_each_paid_once_a_no_too(
+    tmp_path: Path, reminder_tool: AgentTool
+) -> None:
+    redis = fakeredis.FakeAsyncRedis()
+    model = FakeModel(
+        turn("Збережу.", remind()),  # type: ignore[arg-type]
+        turn("І ще одне.", remind("r2", due_date="2026-12-20")),  # type: ignore[arg-type]
+        turn("Друге не зберігаю."),
+    )
+    desk = make_desk(model, tmp_path, tools=(reminder_tool,))
+    async with serve(("farmer_a", desk), redis=redis) as client:
+        asked = (await client.post("/ask", json=QUESTION)).json()
+        thread = asked["thread_id"]
+        again = (await client.post("/confirm", json={"thread_id": thread, "approved": True})).json()
+        done = (await client.post("/confirm", json={"thread_id": thread, "approved": False})).json()
+
+    assert [action["call_id"] for action in again["awaiting"]] == ["r2"]
+    assert done["stop_reason"] == StopReason.ANSWERED
+    [day] = await redis.keys("budget:*")
+    assert float(await redis.get(day)) == pytest.approx(done["cost_usd"])  # three steps, once
 
 
 # --- a tag cut between two chunks

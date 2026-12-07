@@ -49,6 +49,8 @@ class AskResponse(BaseModel):
     answer: str | None  # None while the request awaits the farmer
     awaiting: tuple[PendingAction, ...]
     steps: int = Field(ge=0)
+    # the thread's model calls so far: after /confirm it holds the question's part too, so the
+    # costs of /ask and /confirm are not added up (the key is charged each part once)
     cost_usd: float = Field(ge=0)
     latency_s: float = Field(ge=0)
     cached: bool = False  # from the answer cache (cache.py): no model call, nothing paid

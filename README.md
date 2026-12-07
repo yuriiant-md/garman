@@ -10,7 +10,7 @@ Stage 2, RAG with citations, is ready: the corpus, the chunks, the search, the a
 
 Stage 3, agents, is ready: a LangGraph agent on Claude Haiku 5.5 that calls two MCP servers of its own (`contracts`, `calculators`), the stage 2 search and three tools with a side effect that wait for the farmer's yes in code; it has memory across sessions and takes the farmer's corrections ("MCP servers (stage 3)" and below). On 27 tasks, checked in plain Python with no LLM judge, three final runs passed 26, 26 and 27; 25 of 27 tasks passed in all three (pass^3 93%), with no action ever run without the farmer's yes.
 
-The three stages are reported in Ukrainian in `REPORT.md`, stage 3 first. `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. Both are in Ukrainian.
+The stages are reported in Ukrainian in `REPORT.md`, the newest first; stage 4 so far holds the benchmark. `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. Both are in Ukrainian.
 
 ## Reproduce stage 1
 
@@ -628,6 +628,22 @@ In `/metrics` the route is `/contracts`, and its seconds end with the `202`: the
 
 **Every POST has a size.** The same middleware caps the JSON of `/ask`, `/ask/stream` and `/confirm` at 64 KB (a question is at most 2000 characters): before #55 a body of any size was read into memory before the key was checked.
 
+## The benchmark of the service (stage 4)
+
+`make bench` (#56, paid: about $0.37 and 10 minutes) times the service as the farmer meets it. It starts the service itself (uvicorn, as `make serve`) with a key made for the run and its own Redis database (`redis://127.0.0.1:6379/14`, flushed before each run, so no answer comes from the cache), and asks the 22 questions of `configs/bench_questions.yaml` over `/ask/stream`: 14 one-turn tasks of stage 3 and 8 more (the law, the calculators, other clauses). The first request to the fresh service is the cold one and is shown apart; then `RUNS` runs (3). A 429 of the rate limit is waited out (`Retry-After`, up to 2 minutes) and is not a sample.
+
+```bash
+make bench                                          # 1 cold + 3 × 22 requests
+make bench RUNS=1 IDS=t01_contracts,t08_greeting    # a cheap check
+```
+
+- **TTFT** is the first token of the answer: of the model call that asked for no tool. **e2e** ends at the `done` event. The **stages** (model, tools, search, rerank, guardrails) come from the trace line the service wrote for the request (#54), found by the answer's `trace_id`.
+- Only answered warm requests (`stop_reason` `answered`, not from the cache, with their trace line) are in p50/p95/p99 and in the cost; any other one is listed by its reason. The cost of 1000 requests is the mean `request_cost_usd` × 1000: embeddings and the rerank are local ($0), and no request calls the stage 2 judge.
+- `results/stage4/bench/<start>/`: `table.md` and `requests.jsonl` (one line per request: ids, times, stages, cost; no question or answer text). The service's own log is `data/traces/bench-<start>.log`, out of git.
+- A run broken off (Redis down, `Ctrl+C`) still writes the requests made so far, and exits with 1.
+
+The run of 07.12, `results/stage4/bench/2026-12-07T13-48-54/`: 66 of 66 answered, TTFT p50 5.0 s / p95 11.1 s, e2e p50 6.6 s / p95 14.6 s, $5.54 per 1000 requests. The rerank of the law questions is most of their wait; `REPORT.md`, stage 4.
+
 ## The service in Docker (stage 4)
 
 On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):
@@ -688,7 +704,7 @@ Dockerfile                 the service's image: exactly uv.lock, the code last, 
 .dockerignore              what never goes into the image: .env, data/raw/, the farmers' memory, the tests
 .env.example               the API keys, which stage needs which; copy to .env
 main.py                    stage 1 in one command: the whole matrix, then the metrics table
-REPORT.md                  the report of the three stages, in Ukrainian, stage 3 first
+REPORT.md                  the report of the stages, in Ukrainian, the newest first
 REFLECTION.md              how the project was built with a coding agent and how its code was checked, in Ukrainian
 AGENTS.md                  the rules a coding agent follows in this repository, in Ukrainian
 configs/
@@ -701,6 +717,7 @@ configs/
   playbooks/               one farmer's numbers for the calculators: warehouse, freight with dates, cost of money (farmer_a.yaml and farmer_c.yaml are synthetic)
   agent.yaml               the stage 3 agent: the model, the limits of a request, the memory, the retries of safe tools
   agent_tasks.yaml         the stage 3 task set: 27 questions and the checks of each run
+  bench_questions.yaml     stage 4 (#56): the 22 questions of make bench and its cold one
   guardrails.yaml          stage 4: the injection rules and the leak check of answers (#53)
 data/
   texts/                   the 48 texts the models get
@@ -767,6 +784,7 @@ src/observability/         stage 4 (#54): what the service shows of itself
   middleware.py            each HTTP request: its trace id, X-Trace-Id, its code and time
   alert.py                 the main model failing, told to Telegram or the log
   logs.py                  the service's log lines, each with its trace id
+  bench.py                 make bench (#56): SSE times, TTFT, the stages from traces, p50/p95/p99, cost of 1000
 src/llm/                   one model call with its check and one fix (#4): new calls go through it, the four older copies after the hand-in
   calls.py                 call_with_one_fix keeps the first paid reply when the fix request fails; ModelCallError, never the SDK's classes
 src/tools/                 stage 3 calculators: money in plain Python, never by the model
@@ -835,6 +853,7 @@ scripts/
   generate_pairs.py        #36: recap/contract pairs in data/pairs/ (+ pair_render.py), free
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
+  bench.py                 make bench (#56): starts the service, asks the questions over /ask/stream, paid
   summarize_agent_runs.py  several task set runs side by side with pass^k, free
   compare_ocr.py           #32: a vision model against Tesseract on photographed pages; vision won (REPORT.md, stage 3, section 9)
   transcribe_photos.py     #32: a farmer's photographed contract to page texts the contracts server reads, paid
@@ -845,6 +864,7 @@ results/stage1/            the same for the first matrix (Claude and Lapa)
 results/stage2/search/     one folder per search evaluation: search_metrics.md and ranks.jsonl
 results/stage2/answers/    one folder per answers run: report.md and answers.jsonl, then scores.md, judge.jsonl, judge.md and calibration.md; trials/ holds the runs of some questions or of another prompt
 results/stage3/tasks/      one folder per task set run: results.jsonl, summary.md, traces.jsonl, outbox/ (ignored by git since 01.12; earlier runs keep theirs in git); summary_<day>.md puts several runs together
+results/stage4/bench/      one folder per make bench run: table.md and requests.jsonl (times, stages, cost per request; no text)
 ```
 
 The author keeps the work plan locally (`docs/`, outside the repository); its metric rules were moved to "How the metrics are counted".

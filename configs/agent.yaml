@@ -25,7 +25,7 @@ limits:
   # so max_tokens stops first under max_cost_usd. max_cost_usd guards a dearer model: on gpt-4o
   # the same tokens would cost ≈ 0.26 USD.
   max_cost_usd: 0.015
-  tool_timeout_s: 20      # the calls of one turn, run in parallel; a reranked search takes ≈ 2 s
+  tool_timeout_s: 20      # the calls of one turn, run in parallel; a reranked search takes 2–11 s on CPU (make bench, 07.12)
   request_timeout_s: 120  # the whole request; one model call may take up to 60 s (models.yaml)
 # What the agent remembers (src/agents/memory.py, src/agents/profile.py).
 memory:

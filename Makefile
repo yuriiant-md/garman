@@ -1,5 +1,5 @@
 # Commands of stage 1 (install … metrics), 2 (qdrant … ask), 3 (farmers, agent, agent-demo) and
-# 4 (serve, up, api-key, test-redis); see README.md.
+# 4 (serve, up, api-key, test-redis, bench); see README.md.
 ENV_FILE := $(if $(wildcard .env),--env-file .env,)
 # Print each line at once even when the output goes through a pipe (`make run | tee run.log`).
 export PYTHONUNBUFFERED := 1
@@ -9,7 +9,7 @@ QDRANT_READY_URL := http://127.0.0.1:6333/readyz
 QDRANT_WAIT_TRIES := 30
 
 .PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo redis \
-	serve up api-key test-redis
+	serve up api-key test-redis bench
 
 install:
 	uv sync
@@ -109,3 +109,13 @@ test-redis: redis
 api-key:
 	@test -n "$(FARMER)" || { echo "usage: make api-key FARMER=farmer_c" >&2; exit 2; }
 	@uv run python -m scripts.make_api_key $(FARMER)
+
+# Stage 4, paid (about $0.35, 10 min): the service's benchmark (#56). It starts the service
+# itself with its own key and Redis database, asks the 22 questions of
+# configs/bench_questions.yaml over /ask/stream: once to the fresh service (cold), then RUNS
+# times; TTFT, end to end and the stages p50/p95/p99, the cost of 1000 requests, in
+# results/stage4/bench/<start>/. A cheap check: make bench RUNS=1 IDS=t01_contracts,t08_greeting
+RUNS := 3
+bench: qdrant redis farmers
+	$(KEEP_AWAKE) uv run python -m scripts.index_rag
+	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.bench --runs $(RUNS) $(if $(IDS),--ids $(IDS),)

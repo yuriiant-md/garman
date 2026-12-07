@@ -45,6 +45,12 @@ gets it: personal data left in it masked, a copy of the system prompt withdrawn 
 
 A request the schemas refuse is a 422 before any model call. A failure of the service itself is
 a 500 with a message for the farmer, and the error in the log.
+
+Observability (#54, src/observability/): each request gets a trace id (X-Trace-Id, `trace_id`
+of the answer, its log lines); a run's trace line is written here, not by the agent, once the
+answer is checked, with that id and the request's stages. GET /metrics shows the four signals
+in the Prometheus format, open: no label names a farmer or a key. A run whose main model failed
+counts toward the one alert (configs/service.yaml `alert`).
 """
 
 import asyncio
@@ -53,11 +59,11 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
-from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, Security, status
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -68,15 +74,18 @@ from src.agents.events import EventSink, FallbackEvent, StepEvent, TokenEvent
 from src.agents.graph import NothingToConfirm
 from src.agents.limits import StopReason
 from src.agents.memory import Dialogue
-from src.agents.trace import Trace
+from src.agents.trace import Trace, append_trace
 from src.api.cache import CachedAnswer, answer_key, grounds_fingerprint, keep, read_cached
 from src.api.keys import Caller
-from src.api.limits import charge, over_budget, over_rate
+from src.api.limits import charge, over_budget, over_rate, spent_today
 from src.api.schemas import AskRequest, AskResponse, ConfirmRequest, ErrorOut, TokenOut
 from src.api.service import FarmerDesk, Service, get_service, lifespan
 from src.api.stream import release, watched
 from src.documents.masking import mask_pii, unmask
 from src.guardrails.output import WITHDRAWN_ANSWER, checked_answer, prompt_runs, repeats
+from src.observability.metrics import CONTENT_TYPE, Metrics
+from src.observability.middleware import TRACE_HEADER, TRACE_STATE, ObservedRequests
+from src.observability.stages import StageClock, current_scope, stage_timings, timed
 
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
 UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
@@ -93,7 +102,18 @@ api_key = APIKeyHeader(
 ServiceDep = Annotated[Service, Depends(get_service)]
 
 
-async def caller(service: ServiceDep, key: Annotated[str | None, Security(api_key)]) -> Caller:
+def get_metrics(request: Request) -> Metrics:
+    """The app's metrics (create_app): the middleware counts in them too, so they live on the
+    app, not in the service the tests replace."""
+    return cast(Metrics, request.app.state.metrics)
+
+
+MetricsDep = Annotated[Metrics, Depends(get_metrics)]
+
+
+async def caller(
+    service: ServiceDep, metrics: MetricsDep, key: Annotated[str | None, Security(api_key)]
+) -> Caller:
     """Who asks, once their key is known and within its limits (FastAPI runs it once a
     request, however many dependencies ask for it)."""
     found = service.keys.caller(key)
@@ -104,7 +124,7 @@ async def caller(service: ServiceDep, key: Annotated[str | None, Security(api_ke
             headers={"WWW-Authenticate": "APIKey"},
         )
     service.desk(found.farmer)  # a farmer not served: a 403, before anything is counted
-    await _admit(service, found)
+    await _admit(service, found, metrics)
     return found
 
 
@@ -118,15 +138,20 @@ def callers_desk(who: CallerDep, service: ServiceDep) -> FarmerDesk:
 DeskDep = Annotated[FarmerDesk, Depends(callers_desk)]
 
 
-def guarded_question(body: AskRequest, service: ServiceDep, who: CallerDep, desk: DeskDep) -> str:
+def guarded_question(
+    body: AskRequest, service: ServiceDep, who: CallerDep, desk: DeskDep, metrics: MetricsDep
+) -> str:
     """The question as the model may read it (#53): a 422 when it fires an injection rule, once
     the key is known and counted; else with personal data masked, the farmer's own details
     under their tags, so the model, the trace, the memory and the cache key never see them."""
-    if signals := service.guardrails.injection.signals(body.question):
+    with timed("guardrails"):
+        signals = service.guardrails.injection.signals(body.question)
+        masked, _ = mask_pii(body.question, identity=desk.identity)
+    if signals:
         # the rules, not the text: the attempt is in the log, the farmer's words are not
         logger.warning("question of farmer %s refused: %s", who.farmer, ", ".join(signals))
+        metrics.guardrail_block("question")
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, REFUSED_MESSAGE)
-    masked, _ = mask_pii(body.question, identity=desk.identity)
     return masked
 
 
@@ -135,32 +160,39 @@ QuestionDep = Annotated[str, Depends(guarded_question)]
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Garman", lifespan=lifespan)
+    # made here, not in the lifespan: the tests' clients run no lifespan
+    app.state.metrics = metrics = Metrics()
     app.add_api_route("/ask", ask_once, methods=["POST"])
     app.add_api_route(
         "/ask/stream", ask_streamed, methods=["POST"], response_class=EventSourceResponse
     )
     app.add_api_route("/confirm", confirm_action, methods=["POST"])
+    app.add_api_route("/metrics", metrics_page, methods=["GET"], include_in_schema=False)
     app.add_exception_handler(Exception, internal_error)
+    routes = frozenset(getattr(route, "path", "") for route in app.routes)
+    app.add_middleware(ObservedRequests, metrics=metrics, routes=routes)
     return app
 
 
 async def ask_once(
-    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep
+    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep, metrics: MetricsDep
 ) -> AskResponse:
     started = time.monotonic()
     key = await _cache_key(service, desk, who, question)
     if (hit := await read_cached(service.redis, key)) is not None:
+        metrics.cache_hit()
         return _served(hit, desk, started)
-    trace = await _charged(service, who, desk, lambda: _ask(desk, service, question, None))
+    ran = await _charged(service, who, desk, lambda: _ask(desk, service, question, None))
+    trace, withdrawn = _checked(ran, desk, service)
+    await _observed(service, metrics, ran, withdrawn=withdrawn)
     _refuse_unavailable(trace, service, who)
-    trace, withdrawn = _checked(trace, desk, service)
     if not withdrawn:  # a withdrawn answer is asked anew next time
         await keep(service.redis, key, trace, service.config.cache_ttl_s, service.clock())
     return response(trace, desk, withdrawn=withdrawn)
 
 
 async def ask_streamed(
-    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep
+    question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep, metrics: MetricsDep
 ) -> AsyncIterator[ServerSentEvent]:
     held, step = "", 1  # the start of a tag cut between two chunks (stream.release), and its step
     # what the model has written so far, checked before each chunk goes out (#53)
@@ -170,6 +202,7 @@ async def ask_streamed(
         started = time.monotonic()
         key = await _cache_key(service, desk, who, question)
         if (hit := await read_cached(service.redis, key)) is not None:
+            metrics.cache_hit()
             yield _token(1, hit.answer, desk)
             yield ServerSentEvent(event="done", data=_served(hit, desk, started))
             return
@@ -181,7 +214,9 @@ async def ask_streamed(
             async for item in told:
                 if isinstance(item, TokenEvent):
                     written += item.text
-                    if stopped or repeats(written, runs, min_words):
+                    with timed("guardrails"):  # read on every chunk: part of the stage
+                        copied = stopped or repeats(written, runs, min_words)
+                    if copied:
                         held, stopped = "", True  # a copy of the prompt: no more tokens
                         continue
                     text, held = release(held, item.text)
@@ -193,21 +228,29 @@ async def ask_streamed(
                     held = ""
                     yield ServerSentEvent(event="fallback", data=item.model_dump(exclude={"kind"}))
                     continue
-                if held:  # the step's text has ended (a step, or a model that broke off)
+                if isinstance(item, StepEvent):
+                    if held:  # the step's text has ended
+                        yield _token(step, held, desk)
+                        held = ""
+                    yield ServerSentEvent(event="step", data=item.model_dump(exclude={"kind"}))
+                    continue
+                # the run's end, seen before anything more is sent: a farmer leaving at the
+                # next yield must not lose the line, the metrics or the alert of a paid run
+                unavailable = item.stop_reason is StopReason.UNAVAILABLE
+                checked, withdrawn = _checked(item, desk, service)
+                if stopped and not withdrawn and not unavailable:  # a copy in an earlier step
+                    checked = checked.model_copy(update={"answer": WITHDRAWN_ANSWER})
+                    withdrawn = True
+                await _observed(service, metrics, item, withdrawn=withdrawn)
+                if held:  # the text of a model that broke off
                     yield _token(step, held, desk)
                     held = ""
-                if isinstance(item, StepEvent):
-                    yield ServerSentEvent(event="step", data=item.model_dump(exclude={"kind"}))
-                elif item.stop_reason is StopReason.UNAVAILABLE:
+                if unavailable:
                     _log_unavailable(item, who)
                     retry_s = service.config.unavailable_retry_s
                     out = ErrorOut(message=UNAVAILABLE_MESSAGE, retry_after_s=retry_s)
                     yield ServerSentEvent(event="error", data=out)
                 else:
-                    checked, withdrawn = _checked(item, desk, service)
-                    if stopped and not withdrawn:  # a copy in an earlier step: told, not cut
-                        checked = checked.model_copy(update={"answer": WITHDRAWN_ANSWER})
-                        withdrawn = True
                     if not withdrawn:
                         ttl_s = service.config.cache_ttl_s
                         await keep(service.redis, key, checked, ttl_s, service.clock())
@@ -219,36 +262,91 @@ async def ask_streamed(
 
 
 async def confirm_action(
-    body: ConfirmRequest, service: ServiceDep, who: CallerDep, desk: DeskDep
+    body: ConfirmRequest, service: ServiceDep, who: CallerDep, desk: DeskDep, metrics: MetricsDep
 ) -> AskResponse:
     def resume() -> Awaitable[Trace]:
-        return desk.agent.resume(
-            body.thread_id, approved=body.approved, trace_file=service.trace_file
-        )
+        return desk.agent.resume(body.thread_id, approved=body.approved)  # _observed writes
 
     try:
-        trace = await _charged(service, who, desk, resume)
+        ran = await _charged(service, who, desk, resume)
     except NothingToConfirm:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "no action of this thread waits for a confirmation"
         ) from None
-    if trace.stop_reason is StopReason.UNAVAILABLE:  # it acted: told, never refused with a 503
-        _log_unavailable(trace, who)
-    trace, withdrawn = _checked(trace, desk, service)
+    if ran.stop_reason is StopReason.UNAVAILABLE:  # it acted: told, never refused with a 503
+        _log_unavailable(ran, who)
+    trace, withdrawn = _checked(ran, desk, service)
+    await _observed(service, metrics, ran, withdrawn=withdrawn)
     return response(trace, desk, withdrawn=withdrawn)  # it acted: never kept
 
 
 async def internal_error(request: Request, error: Exception) -> JSONResponse:
+    """Run by Starlette outside the middleware, its scope gone: the request's trace id is read
+    from the request's state (middleware.py), for the log line and the farmer's header."""
+    trace_id = getattr(request.state, TRACE_STATE, None)
     logger.error(
-        "%s %s failed", request.method, request.url.path, exc_info=(type(error), error, None)
+        "%s %s failed, trace %s",
+        request.method,
+        request.url.path,
+        trace_id,
+        exc_info=(type(error), error, None),
     )
-    return JSONResponse(ErrorOut().model_dump(), status_code=500)
+    headers = {TRACE_HEADER: trace_id} if trace_id else None
+    return JSONResponse(ErrorOut().model_dump(), status_code=500, headers=headers)
+
+
+async def metrics_page(service: ServiceDep, metrics: MetricsDep) -> Response:
+    """The metrics in the Prometheus text format; open, as they name no farmer nor key."""
+    await _gauge_budget(service, metrics)
+    return Response(metrics.exposition(), media_type=CONTENT_TYPE)
 
 
 def response(trace: Trace, desk: FarmerDesk, *, withdrawn: bool = False) -> AskResponse:
     """The request's end as the farmer reads it: no answer while it awaits the farmer."""
     answer = None if trace.awaiting else farmer_text(trace, desk.identity)
-    return AskResponse.of(trace, answer, withdrawn=withdrawn)
+    return AskResponse.of(trace, answer, withdrawn=withdrawn, trace_id=_trace_id())
+
+
+def _trace_id() -> str | None:
+    scope = current_scope()
+    return scope.trace_id if scope is not None else None
+
+
+async def _observed(service: Service, metrics: Metrics, ran: Trace, *, withdrawn: bool) -> None:
+    """A run's end, seen by the service (#54): its trace line with the request's trace id and
+    stages, the metrics, the alert. Called once the answer is checked, so its time is in the
+    stages; the line keeps what the model wrote, as the agent's own lines do.
+
+    The metrics and the alert first: a paid run is counted even when its line cannot be
+    written, and a disk that fails costs the farmer no answer, only a line in the log."""
+    scope = current_scope()
+    stages = stage_timings(ran, scope.clock if scope is not None else StageClock())
+    trace = ran.model_copy(update={"trace_id": _trace_id(), "stages": stages})
+    metrics.run_done(trace, stages)
+    if withdrawn:
+        metrics.guardrail_block("answer")
+    if service.alert is not None:
+        service.alert.record(trace)
+    if service.trace_file is None:
+        return
+    try:  # a file write: off the loop
+        await asyncio.to_thread(append_trace, trace, service.trace_file)
+    except OSError as error:  # the class: the id finds the request, the disk is the server's
+        logger.error("trace %s not written: %s", trace.trace_id, type(error).__name__)
+
+
+async def _gauge_budget(service: Service, metrics: Metrics) -> None:
+    """The share of the day's budget spent by the key nearest to it; Redis down leaves the
+    last value: the page is still served, and the 503s of the requests show the outage."""
+    now = service.clock()
+    try:
+        spent = await asyncio.gather(
+            *(spent_today(service.redis, key_id, now) for key_id in service.keys.by_hash)
+        )
+    except RedisError:
+        logger.warning("budget gauge not updated: Redis not reachable")
+        return
+    metrics.budget_used(max(spent, default=0.0) / service.config.daily_budget_usd)
 
 
 def _checked(trace: Trace, desk: FarmerDesk, service: Service) -> tuple[Trace, bool]:
@@ -257,7 +355,8 @@ def _checked(trace: Trace, desk: FarmerDesk, service: Service) -> tuple[Trace, b
     if trace.answer is None:
         return trace, False
     min_words = service.guardrails.leak_min_words
-    checked = checked_answer(trace.answer, desk.agent.system, min_words)
+    with timed("guardrails"):
+        checked = checked_answer(trace.answer, desk.agent.system, min_words)
     if checked.withdrawn:
         logger.warning(
             "answer of request %s withdrawn: it repeats the system prompt", trace.request_id
@@ -265,16 +364,16 @@ def _checked(trace: Trace, desk: FarmerDesk, service: Service) -> tuple[Trace, b
     return trace.model_copy(update={"answer": checked.text}), checked.withdrawn
 
 
-async def _admit(service: Service, who: Caller) -> None:
+async def _admit(service: Service, who: Caller, metrics: Metrics) -> None:
     """Count the request against the key's window, then check the key's day: 429 past
     either, 503 when Redis cannot tell."""
     now, config = service.clock(), service.config
     try:
         wait = await over_rate(service.redis, who.key_id, config.rate_limit, now)
-        reason = "too many requests"
+        reason, limit = "too many requests", "rate"
         if wait is None:
             wait = await over_budget(service.redis, who.key_id, config.daily_budget_usd, now)
-            reason = "the daily budget of this key is spent"
+            reason, limit = "the daily budget of this key is spent", "budget"
     except RedisError:
         logger.exception("limits of farmer %s not checked", who.farmer)
         raise HTTPException(
@@ -283,6 +382,7 @@ async def _admit(service: Service, who: Caller) -> None:
             headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
         ) from None
     if wait is not None:
+        metrics.limit_hit(limit)
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS, reason, headers={"Retry-After": str(wait)}
         )
@@ -366,15 +466,15 @@ def _served(hit: CachedAnswer, desk: FarmerDesk, started: float) -> AskResponse:
         cost_usd=0.0,
         latency_s=time.monotonic() - started,
         cached=True,
+        trace_id=_trace_id(),
     )
 
 
 async def _ask(
     desk: FarmerDesk, service: Service, question: str, on_event: EventSink | None
 ) -> Trace:
-    trace, _ = await ask(
-        desk.agent, desk.memory, Dialogue(), question, service.trace_file, on_event=on_event
-    )
+    # no trace file: _observed writes the line once the request's stages are known (#54)
+    trace, _ = await ask(desk.agent, desk.memory, Dialogue(), question, on_event=on_event)
     return trace
 
 

@@ -43,10 +43,15 @@ async def over_rate(redis: Redis, key_id: str, limit: RateLimit, now: datetime) 
 
 async def over_budget(redis: Redis, key_id: str, budget_usd: float, now: datetime) -> int | None:
     """None while the key has spent less than its daily budget, else the seconds to midnight."""
-    spent = await redis.get(_day_counter(key_id, now))
-    if spent is None or float(spent) < budget_usd:
+    if await spent_today(redis, key_id, now) < budget_usd:
         return None
     return until_midnight(now)
+
+
+async def spent_today(redis: Redis, key_id: str, now: datetime) -> float:
+    """What the key has spent (and holds) in the UTC day of `now`, USD."""
+    spent = await redis.get(_day_counter(key_id, now))
+    return 0.0 if spent is None else float(spent)
 
 
 async def charge(redis: Redis, key_id: str, amount_usd: float, now: datetime) -> None:

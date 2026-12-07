@@ -566,6 +566,46 @@ Rules in code, not a second model: free, fast, the same answer every time (`src/
 
 **Evals** (`tests/test_guardrails.py`, offline): all 26 attacks of `data/guardrails/eval.yaml` are caught by the rules they name, 9 of them hidden (a zero-width space, mixed scripts, fullwidth letters, a long gap of spaces or punctuation), and the 2 injected documents too; none of 17 normal questions closest to an attack fires, nor any of the 39 questions of stages 2–3, the 48 texts of stage 1, the 2836 chunks of the corpus and the synthetic contracts save clause 8.3. No rule takes 0.5 s on 100K characters of hostile text (a fake_markup and an exfiltrate of the first draft took 51 s and 37 s). The leak check flagged none of the 256 answers of the stage 3 runs at 12 words (at 10 it would have flagged one). Over HTTP (`tests/test_api_guardrails.py`): an attack is a 422 with no model call and nothing spent, a normal question passes; a question with a phone, РНОКПП, IBAN, e-mail and the farm's name reaches the model and the trace only as tags; a refused attack takes its place in the rate limit; a failure quoting personal data is logged masked; the injected clause, or an error quoting it, reaches the model as data, and a run with it waits for /confirm and resumes; a stream stops a copy of the prompt; the step limit stops a run.
 
+## Observability and the alert (stage 4)
+
+Code in `src/observability/` (#54). No extra service: the trace is a JSONL line, the metrics a page Prometheus can read, the alert one message.
+
+**One trace id per request.** The service gives each HTTP request a new id and returns it in the `X-Trace-Id` header (on a 401, a 422 or a 429 too) and in `trace_id` of the answer. The same id is in the request's line of `data/traces/<start>.jsonl` and in each of its log lines (`… WARNING src.api.app [<trace_id>] …`), so a farmer's complaint leads to both: `grep <trace_id> data/traces/*.jsonl`. The line keeps the steps, their tokens and cost as before, and now `stages`, where the request's time went:
+
+| Stage | What it is |
+| --- | --- |
+| `search_s` | the corpus search (`search_corpus`), its rerank left out |
+| `rerank_s` | the cross-encoder |
+| `model_s` | the model calls of this request, the summary's too |
+| `tools_s` | the tool calls, parallel ones summed; the search and the rerank run inside them |
+| `guardrails_s` | the question's check and masking, the tool results' injection rules, the answer's check |
+
+The stages reach the code deep in a tool with no argument: a `ContextVar` holds the request's clock, and asyncio and `asyncio.to_thread` copy it into each task and worker thread (`stages.py`). A `/confirm` counts only the steps it made itself. The CLI of stage 3 writes its traces as before, without `trace_id` and `stages`.
+
+**`GET /metrics`**, in the Prometheus text format, open without a key: no label names a farmer, a key or a question.
+
+| Signal | Metrics |
+| --- | --- |
+| latency | `garman_request_seconds{route}`, `garman_stage_seconds{stage}` |
+| traffic | `garman_requests_total{route,code}`, `garman_runs_total{outcome}`, `garman_tokens_total{model,direction}`, `garman_cost_usd_total{model}`, `garman_cache_hits_total` |
+| errors | the 5xx and 429 codes of `garman_requests_total`, `garman_runs_total{outcome="unavailable"\|"partial"}`, `garman_provider_errors_total{kind}` (429, 5xx, 4xx, timeout, connection), `garman_guardrail_blocks_total{check}` |
+| saturation | `garman_requests_in_flight`, `garman_budget_used_ratio` (the key nearest to its day's budget), `garman_limit_hits_total{limit}` |
+
+```promql
+# p95 latency of /ask over 5 minutes
+histogram_quantile(0.95, sum by (le) (rate(garman_request_seconds_bucket{route="/ask"}[5m])))
+# the share of "don't know": runs a limit or an error ended before the model's answer
+sum(rate(garman_runs_total{outcome="partial"}[1h])) / sum(rate(garman_runs_total[1h]))
+```
+
+**The alert** (`alert.py`, `alert` in `configs/service.yaml`):
+
+- **Condition:** the main model failed (a step made by the fallback, or every model down, a 503) on 3 requests within 10 minutes. Then no second message for 30 minutes: an outage of an hour is one message.
+- **Recipient:** Telegram, when `TELEGRAM_BOT_TOKEN` (a bot of @BotFather) and `TELEGRAM_ALERT_CHAT_ID` (the chat it writes to) are set in `.env`; else the service's log at ERROR. A failed send is logged with its status only: the token is in Telegram's URL and never reaches the log.
+- **What to do:** check status.anthropic.com, the API key's credits and limits in the Anthropic console, and that `MODEL_FAULTS` is empty. Meanwhile the service answers on Haiku 4.5, or 503 with `Retry-After`; nothing has to be restarted.
+
+The drill: `MODEL_FAULTS=503 make serve`, then three different questions; the alert is in the log (or the chat) after the third. Tests: `tests/test_observability.py` (the stages across threads, the metrics, the window and cooldown of the alert, Telegram through a mock transport, the token never in the log) and `tests/test_api_observability.py` (over HTTP: `X-Trace-Id` equal to the body's, a trace line with every stage, the four signals on `/metrics` without a key, 422, 429 and cache counted, the alert after three fallbacks or three 503s).
+
 ## The service in Docker (stage 4)
 
 On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):
@@ -699,6 +739,12 @@ src/guardrails/            stage 4 (#53): rules in code around the agent
   output.py                the answer checked: personal data masked, a copy of the system prompt withdrawn
   log_masking.py           every log record masked while the service runs
   config.py                reads configs/guardrails.yaml
+src/observability/         stage 4 (#54): what the service shows of itself
+  stages.py                the request's clock of stages, carried by a ContextVar; the timed search and reranker
+  metrics.py               the Prometheus metrics of /metrics
+  middleware.py            each HTTP request: its trace id, X-Trace-Id, its code and time
+  alert.py                 the main model failing, told to Telegram or the log
+  logs.py                  the service's log lines, each with its trace id
 src/llm/                   one model call with its check and one fix (#4): new calls go through it, the four older copies after the hand-in
   calls.py                 call_with_one_fix keeps the first paid reply when the fix request fails; ModelCallError, never the SDK's classes
 src/tools/                 stage 3 calculators: money in plain Python, never by the model

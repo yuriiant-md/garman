@@ -120,6 +120,7 @@ from src.agents.trace import (
 )
 from src.guardrails.injection import InjectionRules
 from src.llm.calls import ModelCallError
+from src.observability.stages import timed
 
 USABLE_FINISHES = frozenset({"end_turn", "tool_use"})  # any other stop cannot be acted on
 NODES_PER_STEP = 4  # check, model, confirm, tools
@@ -602,7 +603,10 @@ class Agent:
         An error is read too: a tool's exception may quote the document it failed on."""
         if self.guard is None:
             return call
-        signals = self.guard.signals(call.result if call.result is not None else call.error or "")
+        with timed("guardrails"):  # the service's stage timings (#54); nothing in the CLI
+            signals = self.guard.signals(
+                call.result if call.result is not None else call.error or ""
+            )
         return call.model_copy(update={"injection_signals": signals}) if signals else call
 
     def _held(self, request: ToolRequest, blocked: Mapping[str, str]) -> ToolCall:

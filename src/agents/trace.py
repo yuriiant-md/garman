@@ -96,6 +96,22 @@ class SummaryCall(BaseModel):
     error: str | None = None  # the summary was not used: the dialogue stayed as it was
 
 
+class StageTimings(BaseModel):
+    """Where one request's time went (#54), in seconds; written by the service, not the CLI.
+
+    The stages overlap: a search runs inside a tool call, so tools_s holds search_s and
+    rerank_s, and search_s leaves out the rerank inside it. Parallel tool calls are summed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    search_s: float = Field(ge=0)  # the corpus search, its rerank left out
+    rerank_s: float = Field(ge=0)
+    model_s: float = Field(ge=0)  # the model calls of this request, the summary's too
+    tools_s: float = Field(ge=0)
+    guardrails_s: float = Field(ge=0)  # the question's, the tool results', the answer's check
+
+
 class Trace(BaseModel):
     """One request from the question to the stop, or to a question to the farmer."""
 
@@ -121,6 +137,15 @@ class Trace(BaseModel):
     # what the thread had spent when this request took it up again (a yes or a no to
     # `awaiting`); None for a new question, and in the traces written before it was kept
     usage_before: Usage | None = None
+    # the id the service gave the HTTP request (#54): its X-Trace-Id and its log lines;
+    # None in the CLI's traces and in those written before
+    trace_id: str | None = None
+    stages: StageTimings | None = None  # the service's timings of the request (#54)
+
+    @property
+    def own_steps(self) -> tuple[TraceStep, ...]:
+        """The steps this line's request made: a continuation leaves out the thread's before."""
+        return self.steps if self.usage_before is None else self.steps[self.usage_before.steps :]
 
     @property
     def cost_usd(self) -> float:

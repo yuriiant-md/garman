@@ -57,10 +57,21 @@ class AskResponse(BaseModel):
     # the model's answer failed the check of code (guardrails/output.py) and `answer` is the
     # notice in its place: a stream's client replaces the tokens it has shown (#53)
     withdrawn: bool = False
+    # the request's id in X-Trace-Id, the trace line and the log (#54): what to quote in a
+    # complaint; None only outside the service's middleware
+    trace_id: str | None = None
 
     @classmethod
-    def of(cls, trace: Trace, answer: str | None, *, withdrawn: bool = False) -> Self:
+    def of(
+        cls,
+        trace: Trace,
+        answer: str | None,
+        *,
+        withdrawn: bool = False,
+        trace_id: str | None = None,
+    ) -> Self:
         return cls(
+            trace_id=trace_id,
             request_id=trace.request_id,
             thread_id=trace.thread_id,
             stop_reason=trace.stop_reason,

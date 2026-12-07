@@ -27,6 +27,11 @@ conversation, with the profile and the corrections the farmer gave (data/memory/
 The agent has a fallback (#52, configs/agent.yaml `fallback`): a second model on the same client,
 so on the same pool of connections, with its own timeout and retries from models.yaml.
 MODEL_FAULTS takes models down for the drill (faults.py), as FAULTS does tools.
+
+Observability (#54): the search and its reranker are timed for each request's stages, the
+service's log lines carry the request's trace id, and the alert of the main model failing goes
+to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_ALERT_CHAT_ID) or to the log; one under way is sent
+before the service stops.
 """
 
 import asyncio
@@ -77,6 +82,9 @@ from src.extraction.run import (
 )
 from src.guardrails.config import Guardrails, load_guardrails
 from src.guardrails.log_masking import masked_logs
+from src.observability.alert import FailureAlert, notifier_from_env
+from src.observability.logs import traced_logs
+from src.observability.stages import TimedReranker, TimedSearch
 from src.rag.answer_config import load_answer_config
 from src.rag.chunking import Chunk
 from src.rag.context import ContextSettings, Search
@@ -129,6 +137,7 @@ class Service:
     clock: Callable[[], datetime] = field(default=utc_now)  # the limits' windows and days
     # the injection rules for questions, the leak check of answers (#53)
     guardrails: Guardrails = field(default_factory=load_guardrails)
+    alert: FailureAlert | None = None  # the main model failing, told to a human (#54)
 
     def desk(self, farmer: str) -> FarmerDesk:
         """The farmer's desk. A key of a farmer the service does not serve (no folder or no
@@ -234,9 +243,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = load_settings()
     async with AsyncExitStack() as stack:
         stack.enter_context(masked_logs())  # personal data out of every record while serving
+        stack.enter_context(traced_logs())  # the service's lines, each with its trace id (#54)
         search = open_search(stack, settings)
         redis = await open_redis(stack, settings.redis_url)
-        app.state.service = await open_service(stack, settings, search, redis)
+        app.state.service = service = await open_service(stack, settings, search, redis)
+        if service.alert is not None:  # an alert under way is sent before the service stops
+            stack.push_async_callback(service.alert.drain)
         logger.info("serving farmers: %s", ", ".join(app.state.service.desks))
         if keyless := sorted(settings.keys.farmers() - set(app.state.service.desks)):
             logger.warning("API keys of farmers not served: %s", ", ".join(keyless))
@@ -265,7 +277,9 @@ def open_search(stack: AsyncExitStack, settings: Settings) -> Search:
     stack.callback(client.close)
     embedder = bge_m3()
     stamp = index_stamp(settings.chunks, embedder)
-    return Searcher(client, STRUCTURAL_COLLECTION, embedder, stamp, bge_reranker())
+    # timed for each request's stages (#54): the rerank apart from the rest of the search
+    reranker = TimedReranker(bge_reranker())
+    return TimedSearch(Searcher(client, STRUCTURAL_COLLECTION, embedder, stamp, reranker))
 
 
 def farmers_in(root: Path, playbooks: Path) -> tuple[str, ...]:
@@ -322,6 +336,7 @@ async def open_service(
         keys=settings.keys,
         trace_file=TRACES_DIR / f"{started}.jsonl",
         guardrails=settings.guardrails,
+        alert=FailureAlert(settings.service.alert, notifier_from_env(os.environ)),
     )
 
 

@@ -17,6 +17,15 @@ cache_ttl_s: 86400
 # Retry-After, in seconds (#52). An outage of the API seldom ends sooner.
 unavailable_retry_s: 60
 
+# The one alert (#54, src/observability/alert.py): the main model failed (a fallback, or every
+# model down) on `failures` requests within `window_s` seconds; then no second one for
+# `cooldown_s`. It goes to Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_ALERT_CHAT_ID are set
+# (.env), else to the log at ERROR.
+alert:
+  failures: 3
+  window_s: 600
+  cooldown_s: 1800
+
 # Runs waiting for the farmer's yes (/confirm), kept in memory per farmer (graph.py).
 waiting:
   ttl_s: 86400

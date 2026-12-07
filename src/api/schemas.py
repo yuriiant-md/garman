@@ -8,12 +8,14 @@ The answers carry the farmer's text (the farmer's own details back in place of t
 conversation.farmer_text) and what the run cost; the trace with every step stays on the server.
 """
 
+from datetime import datetime
 from typing import Annotated, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from src.agents.limits import StopReason
 from src.agents.trace import PendingAction, Trace
+from src.api.jobs import Job, JobStage, JobStatus
 
 MAX_QUESTION_CHARS = 2000
 THREAD_ID_PATTERN = r"[0-9a-f]{32}"  # graph.Agent.run: uuid4().hex
@@ -82,6 +84,26 @@ class AskResponse(BaseModel):
             latency_s=trace.latency_s,
             withdrawn=withdrawn,
         )
+
+
+class JobOut(BaseModel):
+    """A contract upload's job as the farmer polls it (#55): the 202 of POST /contracts and
+    GET /jobs/{id}. Whose job it is stays on the server: the key names the farmer."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    job_id: str
+    contract_id: str
+    status: JobStatus
+    stage: JobStage  # the progress: received → reading → filed
+    pages: int | None  # with text, once the PDF is read
+    clauses: int | None  # numbered, that an answer can cite
+    message: str | None  # why it failed or was lost, for the farmer
+    updated_at: datetime
+
+    @classmethod
+    def of(cls, job: Job) -> Self:
+        return cls.model_validate(job.model_dump(exclude={"farmer", "created_at"}))
 
 
 class TokenOut(BaseModel):

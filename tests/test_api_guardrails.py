@@ -18,7 +18,7 @@ from src.agents.tools import AgentTool
 from src.api.app import create_app
 from src.api.config import RateLimit, ServiceConfig
 from src.api.limits import over_budget
-from src.api.service import FarmerDesk, get_service
+from src.api.service import FarmerDesk
 from src.guardrails.config import load_guardrails
 from src.guardrails.injection import DATA_NOTE
 from src.guardrails.log_masking import masked_logs
@@ -71,7 +71,7 @@ def serve(
     service = dataclasses.replace(
         make_service(("farmer_a", desk), redis=redis, config=config), trace_file=trace_file
     )
-    app.dependency_overrides[get_service] = lambda: service
+    app.state.service = service
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     return httpx.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": KEY_A}

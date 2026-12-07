@@ -6,6 +6,7 @@ A fake model, tools and Redis behind dependency_overrides, no network.
 import dataclasses
 import io
 import logging
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -21,7 +22,8 @@ from src.api.app import create_app
 from src.api.config import RateLimit
 from src.api.keys import key_hash
 from src.api.limits import charge
-from src.api.service import FarmerDesk, Service, get_service
+from src.api.service import FarmerDesk, Service
+from src.api.uploads import Reading
 from src.llm.calls import CallKind, ModelCallError
 from src.observability.alert import AlertRule, FailureAlert, TelegramNotifier
 from src.observability.logs import traced_logs
@@ -48,7 +50,7 @@ pytestmark = pytest.mark.anyio
 
 def app_of(service: Service) -> FastAPI:
     app = create_app()
-    app.dependency_overrides[get_service] = lambda: service
+    app.state.service = service
     return app
 
 
@@ -159,6 +161,37 @@ async def test_an_unknown_path_is_counted_as_other(tmp_path: Path) -> None:
         page = (await client.get("/metrics")).text
 
     assert sample(page, "garman_requests_total", route="other", code="404") == 1
+
+
+async def test_a_path_with_a_parameter_is_counted_under_its_route(tmp_path: Path) -> None:
+    service = service_of(("farmer_a", make_desk(FakeModel(turn(TAGGED)), tmp_path)))
+    async with client_of(service) as client:
+        await client.get(f"/jobs/{'0' * 32}")
+        page = (await client.get("/metrics")).text
+
+    assert sample(page, "garman_requests_total", route="/jobs/{job_id}", code="404") == 1
+
+
+async def test_the_work_after_the_reply_is_not_in_the_request_s_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_s = 0.5
+
+    def slow_read(*args: object, **kwargs: object) -> Reading:  # the upload's background job
+        time.sleep(slow_s)
+        return Reading(pages=1, clauses=1)
+
+    monkeypatch.setattr("src.api.app.read_upload", slow_read)
+    desk = make_desk(FakeModel(turn(TAGGED)), tmp_path)
+    desk.contracts.mkdir(parents=True)
+    async with client_of(service_of(("farmer_a", desk))) as client:
+        files = {"file": ("k.pdf", b"%PDF-1.7", "application/pdf")}
+        accepted = await client.post("/contracts", files=files, data={"contract_id": "k_002"})
+        page = (await client.get("/metrics")).text
+
+    assert accepted.status_code == 202
+    assert sample(page, "garman_request_seconds_count", route="/contracts") == 1
+    assert sample(page, "garman_request_seconds_sum", route="/contracts") < slow_s
 
 
 async def test_a_refused_question_is_counted_as_a_guardrail_block(tmp_path: Path) -> None:

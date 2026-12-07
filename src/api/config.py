@@ -28,6 +28,7 @@ class ServiceConfig(BaseModel):
     # Retry-After of a 503 when every model of the chain is down (#52)
     unavailable_retry_s: PositiveInt
     alert: AlertRule = AlertRule()  # when the main model failing is told to a human (#54)
+    job_ttl_s: PositiveInt = 7 * 86400  # how long a contract upload's job is kept (#55)
 
 
 def load_service_config(path: Path = SERVICE_CONFIG_PATH) -> ServiceConfig:

@@ -26,6 +26,10 @@ alert:
   window_s: 600
   cooldown_s: 1800
 
+# How long the status of a contract upload is kept in Redis after its last change, in seconds
+# (#55, src/api/jobs.py): GET /jobs/{id} is a 404 after it; the contract stays on the shelf.
+job_ttl_s: 604800
+
 # Runs waiting for the farmer's yes (/confirm), kept in memory per farmer (graph.py).
 waiting:
   ttl_s: 86400

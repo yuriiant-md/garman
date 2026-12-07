@@ -39,7 +39,6 @@ from src.api.service import (
     Service,
     fallback_models,
     farmers_in,
-    get_service,
     load_fallback,
 )
 from src.api.stream import MAX_TAG_CHARS, release, watched
@@ -140,7 +139,7 @@ def serve(
     """A client of a service of `desks`, sending `key` (None: no key at all)."""
     app = create_app()
     service = make_service(*desks, redis=redis, config=config, clock_at=clock_at)
-    app.dependency_overrides[get_service] = lambda: service
+    app.state.service = service
     # a 500 is checked as the farmer gets it, not raised into the test
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     headers = {"X-API-Key": key} if key is not None else {}
@@ -551,7 +550,7 @@ async def test_a_run_cut_short_by_the_farmer_keeps_its_hold_on_the_budget(
     model = StallingModel()
     app = create_app()
     service = make_service(("farmer_a", make_desk(model, tmp_path)), redis=redis)
-    app.dependency_overrides[get_service] = lambda: service
+    app.state.service = service
 
     await leave_after_the_first_token(app)
 
@@ -641,7 +640,7 @@ async def test_a_farmer_gone_mid_stream_cancels_the_model_call(tmp_path: Path) -
     model = StallingModel()
     app = create_app()
     service = make_service(("farmer_a", make_desk(model, tmp_path)))
-    app.dependency_overrides[get_service] = lambda: service
+    app.state.service = service
 
     assert await leave_after_the_first_token(app)
     assert model.cancelled.is_set()
@@ -682,6 +681,8 @@ def stream_scope() -> dict[str, object]:
         "root_path": "",
         "headers": [
             (b"content-type", b"application/json"),
+            # as every real client sends it: a POST without one is a 411 (body_limit.py)
+            (b"content-length", str(len(json.dumps(QUESTION).encode())).encode()),
             (b"host", b"test"),
             (b"x-api-key", KEY_A.encode()),
         ],

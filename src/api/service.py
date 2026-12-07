@@ -12,8 +12,10 @@ and a playbook
 warning: farmer_b of the stage 3 tasks is only "another farmer". Each farmer's agent holds the
 runs waiting for that farmer's yes (graph.py), so a thread of one farmer is unknown to another's.
 
-A request gets it all through get_service(), which the tests replace (dependency_overrides) with
-a service of fake models and tools: no network, no paid call.
+A request gets it all through get_service(), from the app's state, where the tests put a
+service of fake models and tools instead (no network, no paid call). The state, not a
+dependency override: the upload's key is checked by a middleware (body_limit.py), before any
+dependency runs, and both must see the same service.
 
 Two things the async agent (#48) asks of the service:
 - a sized pool of worker threads: a local tool over its timeout is abandoned, not killed, and
@@ -70,6 +72,7 @@ from src.agents.reminders import OUTBOX_DIR, ReminderStore
 from src.agents.tools import AgentTool
 from src.api.config import ServiceConfig, load_service_config
 from src.api.keys import ApiKeys, load_keys
+from src.api.uploads import recover_after_restart
 from src.documents.masking import IDENTITY_NAME, FarmerIdentity, load_identity
 from src.extraction.anthropic_extractor import AnthropicConfig
 from src.extraction.prompts import Prompt, load_prompt
@@ -148,7 +151,7 @@ class Service:
 
 
 def get_service(request: Request) -> Service:
-    """The service the lifespan opened; the tests override this dependency."""
+    """The service the lifespan opened, or the one a test put on the app's state."""
     return cast(Service, request.app.state.service)
 
 
@@ -246,6 +249,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stack.enter_context(traced_logs())  # the service's lines, each with its trace id (#54)
         search = open_search(stack, settings)
         redis = await open_redis(stack, settings.redis_url)
+        # the uploads a restart cut short (#55): lost, their files removed, before any new one
+        lost = await recover_after_restart(
+            redis, settings.contracts_root, settings.service.job_ttl_s, utc_now()
+        )
+        if lost:
+            logger.warning("%d contract uploads lost in a restart", len(lost))
         app.state.service = service = await open_service(stack, settings, search, redis)
         if service.alert is not None:  # an alert under way is sent before the service stops
             stack.push_async_callback(service.alert.drain)

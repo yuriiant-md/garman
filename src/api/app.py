@@ -14,6 +14,12 @@
 - POST /confirm: the farmer's yes or no to the actions an answer awaits (`awaiting`), as JSON.
   The farmer's answer comes from this request only: no tool or text of the model can give it.
   A second answer to the same question, or a thread of no such question, is a 409.
+- POST /contracts: a contract PDF for the farmer's shelf (#55), a 202 with its job once the file
+  is saved; the job reads it after the reply (uploads.py). GET /jobs/{job_id}: how far it got.
+  The key is checked on both, but polling a job is not counted against the rate limit.
+
+Before any of it, a POST's body is weighed by its headers (body_limit.py): over its route's size
+a 413, an upload without a known key a 401, before a byte of the body is read.
 
 Every request first shows its key (X-API-Key): none or an unknown one is a 401, a key of a farmer
 not served here a 403, before anything is counted. Then the key's requests in the window and its
@@ -59,11 +65,25 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated, cast
 from uuid import uuid4
 
 import anyio
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, Security, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    Security,
+    UploadFile,
+    status,
+)
+from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -75,17 +95,28 @@ from src.agents.graph import NothingToConfirm
 from src.agents.limits import StopReason
 from src.agents.memory import Dialogue
 from src.agents.trace import Trace, append_trace
+from src.api.body_limit import MAX_JSON_BODY_BYTES, BodyLimit
 from src.api.cache import CachedAnswer, answer_key, grounds_fingerprint, keep, read_cached
+from src.api.jobs import JOB_ID_PATTERN, Job, JobStage, JobStatus, read_job, save_job
 from src.api.keys import Caller
 from src.api.limits import charge, over_budget, over_rate, spent_today
-from src.api.schemas import AskRequest, AskResponse, ConfirmRequest, ErrorOut, TokenOut
+from src.api.schemas import AskRequest, AskResponse, ConfirmRequest, ErrorOut, JobOut, TokenOut
 from src.api.service import FarmerDesk, Service, get_service, lifespan
 from src.api.stream import release, watched
+from src.api.uploads import (
+    FORM_OVERHEAD_BYTES,
+    MAX_UPLOAD_BYTES,
+    part_path,
+    read_upload,
+    receive_upload,
+    run_upload,
+)
 from src.documents.masking import mask_pii, unmask
 from src.guardrails.output import WITHDRAWN_ANSWER, checked_answer, prompt_runs, repeats
 from src.observability.metrics import CONTENT_TYPE, Metrics
 from src.observability.middleware import TRACE_HEADER, TRACE_STATE, ObservedRequests
 from src.observability.stages import StageClock, current_scope, stage_timings, timed
+from src.servers.contract_access import ID_PATTERN
 
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
 UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
@@ -111,11 +142,11 @@ def get_metrics(request: Request) -> Metrics:
 MetricsDep = Annotated[Metrics, Depends(get_metrics)]
 
 
-async def caller(
-    service: ServiceDep, metrics: MetricsDep, key: Annotated[str | None, Security(api_key)]
+async def known_caller(
+    service: ServiceDep, key: Annotated[str | None, Security(api_key)]
 ) -> Caller:
-    """Who asks, once their key is known and within its limits (FastAPI runs it once a
-    request, however many dependencies ask for it)."""
+    """Who asks, once their key is known; nothing is counted (GET /jobs is polled). Async
+    with no await: a plain def would cost a worker thread for a lookup in a dict."""
     found = service.keys.caller(key)
     if found is None:
         raise HTTPException(
@@ -124,8 +155,17 @@ async def caller(
             headers={"WWW-Authenticate": "APIKey"},
         )
     service.desk(found.farmer)  # a farmer not served: a 403, before anything is counted
-    await _admit(service, found, metrics)
     return found
+
+
+KnownCallerDep = Annotated[Caller, Depends(known_caller)]
+
+
+async def caller(service: ServiceDep, metrics: MetricsDep, who: KnownCallerDep) -> Caller:
+    """Who asks, once their key is known and within its limits (FastAPI runs it once a
+    request, however many dependencies ask for it)."""
+    await _admit(service, who, metrics)
+    return who
 
 
 CallerDep = Annotated[Caller, Depends(caller)]
@@ -167,9 +207,19 @@ def create_app() -> FastAPI:
         "/ask/stream", ask_streamed, methods=["POST"], response_class=EventSourceResponse
     )
     app.add_api_route("/confirm", confirm_action, methods=["POST"])
+    app.add_api_route("/contracts", upload_contract, methods=["POST"], status_code=202)
+    app.add_api_route("/jobs/{job_id}", job_status, methods=["GET"])
     app.add_api_route("/metrics", metrics_page, methods=["GET"], include_in_schema=False)
     app.add_exception_handler(Exception, internal_error)
     routes = frozenset(getattr(route, "path", "") for route in app.routes)
+    # added first, so it runs inside ObservedRequests: its refusals have a trace id and count
+    limits = {
+        "/ask": MAX_JSON_BODY_BYTES,
+        "/ask/stream": MAX_JSON_BODY_BYTES,
+        "/confirm": MAX_JSON_BODY_BYTES,
+        "/contracts": MAX_UPLOAD_BYTES + FORM_OVERHEAD_BYTES,
+    }
+    app.add_middleware(BodyLimit, limits=limits, keyed=frozenset({"/contracts"}))
     app.add_middleware(ObservedRequests, metrics=metrics, routes=routes)
     return app
 
@@ -278,6 +328,82 @@ async def confirm_action(
     trace, withdrawn = _checked(ran, desk, service)
     await _observed(service, metrics, ran, withdrawn=withdrawn)
     return response(trace, desk, withdrawn=withdrawn)  # it acted: never kept
+
+
+async def upload_contract(
+    file: Annotated[UploadFile, File(description="The contract: a PDF with its text in it")],
+    contract_id: Annotated[
+        str,
+        Form(
+            pattern=rf"^{ID_PATTERN}$",
+            description="The contract's id on the farmer's shelf, such as k_002 or k_001_du1",
+        ),
+    ],
+    tasks: BackgroundTasks,
+    reply: Response,
+    service: ServiceDep,
+    who: CallerDep,
+    desk: DeskDep,
+) -> JobOut:
+    """A 202 with the job once the file is saved beside the shelf; the job reads it after
+    the reply (uploads.py) and GET /jobs/{job_id} tells how far it got."""
+    await receive_upload(file, desk.contracts, contract_id, MAX_UPLOAD_BYTES)
+    try:
+        job = await _queued_job(service, who, contract_id)
+    except BaseException:  # no job will end the part: it goes now, or the id stays a 409
+        part_path(desk.contracts, contract_id).unlink(missing_ok=True)  # sync: cancel-safe
+        raise
+    read = partial(read_upload, contract_id=contract_id, identity=desk.identity)
+    ttl_s = service.config.job_ttl_s
+    tasks.add_task(
+        run_upload, service.redis, job, desk.contracts, ttl_s, clock=service.clock, read=read
+    )
+    reply.headers["Location"] = f"/jobs/{job.job_id}"
+    return JobOut.of(job)
+
+
+async def _queued_job(service: Service, who: Caller, contract_id: str) -> Job:
+    """A new job of the farmer's upload, saved in Redis; Redis down is a 503."""
+    now = service.clock()
+    job = Job(
+        job_id=uuid4().hex,
+        farmer=who.farmer,
+        contract_id=contract_id,
+        status=JobStatus.QUEUED,
+        stage=JobStage.RECEIVED,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        await save_job(service.redis, job, service.config.job_ttl_s)
+    except RedisError:
+        logger.exception("job of farmer %s not saved", who.farmer)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "the service cannot keep the job now",
+            headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
+        ) from None
+    return job
+
+
+async def job_status(
+    job_id: Annotated[str, PathParam(pattern=rf"^{JOB_ID_PATTERN}$")],
+    service: ServiceDep,
+    who: KnownCallerDep,
+) -> JobOut:
+    """The farmer's own job; another farmer's is a 404, as one that never was."""
+    try:
+        job = await read_job(service.redis, job_id)
+    except RedisError:
+        logger.exception("job %s of farmer %s not read", job_id, who.farmer)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "the service cannot read the job now",
+            headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
+        ) from None
+    if job is None or job.farmer != who.farmer:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such job")
+    return JobOut.of(job)
 
 
 async def internal_error(request: Request, error: Exception) -> JSONResponse:

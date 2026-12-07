@@ -606,6 +606,28 @@ sum(rate(garman_runs_total{outcome="partial"}[1h])) / sum(rate(garman_runs_total
 
 The drill: `MODEL_FAULTS=503 make serve`, then three different questions; the alert is in the log (or the chat) after the third. Tests: `tests/test_observability.py` (the stages across threads, the metrics, the window and cooldown of the alert, Telegram through a mock transport, the token never in the log) and `tests/test_api_observability.py` (over HTTP: `X-Trace-Id` equal to the body's, a trace line with every stage, the four signals on `/metrics` without a key, 422, 429 and cache counted, the alert after three fallbacks or three 503s).
 
+## Uploading a contract (stage 4)
+
+A farmer adds a contract to their shelf over the API (#55, `src/api/uploads.py`, `src/api/jobs.py`). For now only a PDF with its text in it; photos are read by `scripts/transcribe_photos.py` as before.
+
+```bash
+curl -X POST localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY" \
+     -F contract_id=k_002 -F file=@contract.pdf          # 202 {"job_id": "…", "status": "queued"}
+curl localhost:8000/jobs/<job_id> -H "X-API-Key: $GARMAN_KEY"   # queued → running → done
+```
+
+- **`POST /contracts`** answers `202` with the job and `Location: /jobs/<job_id>` once the file is saved beside the shelf as `.<contract_id>.pdf.part`: a name the contracts server does not list, so the agent never sees a file not checked yet. The farmer types `contract_id` (`k_002`, or `k_001_du1` for an additional agreement); a name from a phone such as `Договір (1).pdf` could not be one. Refused at once, by the headers before the body is read (`src/api/body_limit.py`): no known key (`401`: FastAPI would read the whole form before the route's key check), a body over 20 MB (`413`, by its `Content-Length`; a chunked one is a `411`). Then: a file that does not start as a PDF (`415`), an id outside the pattern (`422`), an id already on the shelf or being uploaded (`409`). It counts against the key's rate limit like `/ask`. A `.part` whose upload broke off (the request cancelled, the reply never sent) would hold the id: the route removes it when it fails after saving it, and the next upload of the same id removes one older than 5 minutes, as no job takes that long.
+- **The job** reads the PDF in a worker thread as the contracts server will read it (masked, cleaned, cut into clauses), off the event loop, so other farmers' streams do not stall. A PDF with no text (a scan), with no numbered clause, or one that cannot be opened fails the job with a reason in Ukrainian (`message`). A good one is filed as `<contract_id>.pdf` (`os.link`: a contract filed meanwhile under the same id is never replaced) and the agent sees it from the next question; the answer cache misses, as the shelf changed.
+- **`GET /jobs/{job_id}`**: `status` (`queued`, `running`, `done`, `failed`, `lost`), `stage` (`received` → `reading` → `filed`), and once read the pages with text and the clauses. Another farmer's job is a 404, as one that never was. Polling is not counted against the rate limit. A job is kept in Redis for 7 days after its last change (`job_ttl_s`).
+
+**On a restart.** The job is a FastAPI `BackgroundTask`: it runs in the API's own process, after the reply. A normal stop (`Ctrl+C`, `docker compose stop`) waits for it, as uvicorn finishes open requests first. A crash or a kill ends it half way: at the next start the service marks every job not finished `lost` («завантажте ще раз») and removes the `.part` files left. A job whose contract got on the shelf, and only its last status was not saved (Redis down at that moment), is marked `done` instead. Nothing is lost but the farmer's time: the file was never on the shelf, and the job costs no money.
+
+**Why `BackgroundTasks`, not a worker queue** (arq, Celery): the job takes about a second and makes no paid call, and the service runs as one process. A queue would add a worker process to run, deploy and watch, for jobs it could resume after a restart; here a lost job is simply uploaded again. It becomes worth it when a job is long or paid: reading photographed pages with the vision model (≈ $0.002 a page) is the case for a queue, or for more than one API process, as each start marks the jobs not finished lost.
+
+In `/metrics` the route is `/contracts`, and its seconds end with the `202`: the job after it is not counted in them. Tests: `tests/test_api_jobs.py`, `tests/test_api_body_limit.py`.
+
+**Every POST has a size.** The same middleware caps the JSON of `/ask`, `/ask/stream` and `/confirm` at 64 KB (a question is at most 2000 characters): before #55 a body of any size was read into memory before the key was checked.
+
 ## The service in Docker (stage 4)
 
 On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):

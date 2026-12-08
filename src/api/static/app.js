@@ -1,6 +1,6 @@
 "use strict";
 
-// The demo page (#59): a thin client over the public API, the routes a curl or a later bot
+// The demo page (#59, #67): a thin client over the public API, the routes a curl or a later bot
 // calls too. The model's text goes on the page as text only (textContent), never as HTML.
 // The key lives in sessionStorage: gone when the tab is closed.
 
@@ -55,14 +55,6 @@ const STOP_NOTES = Object.freeze({
   unavailable: "Модель зараз недоступна, показано лише те, що встигли.",
 });
 
-const CITATION = /(\*\*[^*\n]+\*\*|п\.\s?\d+(?:\.\d+)*|ст\.\s?\d+(?:-\d+)?)/;
-// the bullets are those src/agents/brief.py counts as points (BULLETS)
-const LIST_ITEM = /^\s*(?:([-–*•])|(\d+)[.)])\s+(.*)$/;
-// the line after which an answer's details begin (#62): the prompt writes it, the service's
-// length check (src/agents/brief.py) stops there; the page folds what follows
-const DETAILS_MARKER = "Детальніше:";
-const DETAILS_LINE = new RegExp(`^[ \\t]*${DETAILS_MARKER}`, "m");
-const DETAILS_LABEL = "Детальніше";
 
 const byId = (id) => document.getElementById(id);
 
@@ -143,6 +135,7 @@ async function signIn(event) {
     keepKey(key);
     field.value = "";
     showScreen(true);
+    loadShelf();
   } catch (error) {
     say(problem, failureText(error));
   } finally {
@@ -155,8 +148,8 @@ function signOut(reason = "") {
   session.abort();
   session = new AbortController();
   keepKey("");
-  byId("thread").replaceChildren(byId("welcome"));
-  byId("welcome").hidden = false;
+  clearConversation();
+  clearShelf();
   byId("question").value = "";
   byId("question").style.removeProperty("height");
   setAsking(false);
@@ -305,175 +298,107 @@ function failureText(error) {
     : "Немає зв'язку з сервісом. Спробуйте ще раз.";
 }
 
-// --- the answer as text: paragraphs, lists, bold and the citations marked, built from nodes
-
-function renderAnswer(box, text) {
-  const found = DETAILS_LINE.exec(text);
-  const rest = found === null ? "" : text.slice(found.index + found[0].length);
-  // no fold until something stands under the marker: a streamed answer may stop right at it
-  if (rest.trim() === "") {
-    box.replaceChildren(...blocksOf(found === null ? text : text.slice(0, found.index)));
-    return;
-  }
-  // the answer is drawn anew with each streamed piece: a fold the farmer opened stays open
-  const details = document.createElement("details");
-  details.className = "turn__details";
-  details.open = box.querySelector(".turn__details")?.open ?? false;
-  const summary = document.createElement("summary");
-  summary.className = "turn__more";
-  summary.textContent = DETAILS_LABEL;
-  details.append(summary, ...blocksOf(rest));
-  box.replaceChildren(...blocksOf(text.slice(0, found.index)), details);
-}
-
-function blocksOf(text) {
-  const blocks = [];
-  let list = null;
-  for (const line of text.split("\n")) {
-    const item = line.match(LIST_ITEM);
-    if (item) {
-      const kind = item[2] ? "OL" : "UL";
-      if (list === null || list.tagName !== kind) {
-        list = document.createElement(kind.toLowerCase());
-        blocks.push(list);
-      }
-      list.append(inline("li", item[3]));
-      continue;
-    }
-    list = null;
-    if (line.trim() !== "") {
-      blocks.push(inline("p", line.replace(/^#+\s*/, "")));
-    }
-  }
-  return blocks;
-}
-
-function inline(tag, text) {
-  const element = document.createElement(tag);
-  text.split(CITATION).forEach((part, index) => {
-    if (part === "") {
-      return;
-    }
-    if (index % 2 === 0) {
-      element.append(part); // a string: appended as a text node
-      return;
-    }
-    const bold = part.startsWith("**");
-    const mark = document.createElement(bold ? "strong" : "span");
-    mark.textContent = bold ? part.slice(2, -2) : part;
-    if (!bold) {
-      mark.className = "cite";
-    }
-    element.append(mark);
-  });
-  return element;
-}
-
-// --- the conversation
-
-const FOLLOW_SLACK_PX = 160; // this close to the bottom, the thread follows what grows in it
-
-// a change of the thread; the page scrolls with it unless the farmer scrolled up to read
-function follow(change) {
-  const page = document.scrollingElement;
-  const atBottom = page.scrollHeight - page.scrollTop - page.clientHeight < FOLLOW_SLACK_PX;
-  change();
-  if (atBottom) {
-    page.scrollTop = page.scrollHeight;
-  }
-}
-
-// a new question or file is the farmer's own act: the page goes to it, the thread's end,
-// at once (no animation for reduced motion, and follow() measures from there)
-function addToThread(node) {
-  byId("welcome").hidden = true;
-  byId("thread").append(node);
-  document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
-}
+// --- the conversation: the current question and its steps in the band, its answer below,
+// the questions before it folded under «Раніше», the newest first
 
 function fromTemplate(id) {
   return byId(id).content.firstElementChild.cloneNode(true);
 }
 
-// one question and what came of it; its steps fold into one line once the answer is there
+let current = null; // the Turn in the band
+
+function showTurn(turn) {
+  if (current !== null) {
+    archive(current);
+  }
+  current = turn;
+  byId("welcome").hidden = true;
+  byId("new-chat").hidden = false;
+  byId("current-head").replaceChildren(turn.head);
+  byId("current").replaceChildren(turn.node);
+  document.scrollingElement.scrollTop = 0; // the farmer's own act: the page goes to it
+}
+
+// a turn leaves the band for «Раніше»; its nodes move, so an answer still on its way lands there
+function archive(turn) {
+  const item = document.createElement("details");
+  item.className = "earlier__item";
+  const summary = document.createElement("summary");
+  summary.textContent = turn.question;
+  item.append(summary, turn.steps, turn.node);
+  byId("earlier-list").prepend(item);
+  byId("earlier").hidden = false;
+}
+
+function clearConversation() {
+  current = null;
+  byId("current-head").replaceChildren();
+  byId("current").replaceChildren();
+  byId("earlier-list").replaceChildren();
+  byId("earlier").hidden = true;
+  byId("welcome").hidden = false;
+  byId("new-chat").hidden = true;
+}
+
+// one question and what came of it: its steps as a timeline, its answer as a card
 class Turn {
   constructor(question, onDecision) {
-    const node = fromTemplate("turn-template");
-    const part = (name) => node.querySelector(`.turn__${name}`);
+    this.question = question;
+    this.head = fromTemplate("head-template");
+    this.head.querySelector(".head__question").textContent = question;
+    this.steps = this.head.querySelector(".steps");
+    this.node = fromTemplate("turn-template");
+    const part = (name) => this.node.querySelector(`.answer__${name}`);
     this.parts = {
-      steps: part("steps"),
-      status: part("status"),
-      log: part("log"),
-      answer: part("answer"),
+      body: part("body"),
       confirm: part("confirm"),
       actions: part("actions"),
       problem: part("problem"),
       meta: part("meta"),
     };
-    this.buttons = [...node.querySelectorAll("[data-approved]")];
+    this.buttons = [...this.node.querySelectorAll("[data-approved]")];
     this.threadId = null;
     this.awaiting = [];
-    part("question").textContent = question;
+    this.pending = null; // the step in progress, last in the timeline
     for (const button of this.buttons) {
       button.addEventListener("click", () => onDecision(this, button.dataset.approved === "true"));
     }
-    this.parts.status.addEventListener("click", (event) => {
-      if (this.busy) {
-        event.preventDefault(); // the log opens once the work is done
-      }
-    });
-    addToThread(node);
-  }
-
-  get busy() {
-    return this.parts.steps.classList.contains("is-busy");
+    showTurn(this);
   }
 
   log(text, kind = "step") {
     const line = document.createElement("li");
-    line.className = `log-line log-line--${kind}`;
+    line.className = `step step--${kind}`;
     line.textContent = text;
-    follow(() => {
-      this.parts.log.append(line);
-      if (this.busy && kind !== "note") {
-        this.parts.status.textContent = `${text}…`;
-      }
-    });
+    this.steps.insertBefore(line, this.pending); // null: at the end
   }
 
   startBusy(text) {
-    this.parts.steps.hidden = false;
-    this.parts.steps.open = false;
-    this.parts.steps.classList.add("is-busy");
-    this.parts.status.setAttribute("aria-disabled", "true");
-    this.parts.status.textContent = text;
+    this.pending?.remove();
+    this.pending = document.createElement("li");
+    this.pending.className = "step step--busy";
+    this.pending.textContent = text;
+    this.steps.append(this.pending);
   }
 
   stopBusy() {
-    this.parts.steps.classList.remove("is-busy");
-    this.parts.status.removeAttribute("aria-disabled");
-    const lines = this.parts.log.childElementCount;
-    this.parts.steps.hidden = lines === 0;
-    this.parts.status.textContent = `Хід роботи · ${lines}`;
+    this.pending?.remove();
+    this.pending = null;
   }
 
   showAnswer(text, live) {
-    follow(() => {
-      renderAnswer(this.parts.answer, text);
-      this.parts.answer.classList.toggle("turn__answer--live", live && text !== "");
-    });
+    renderAnswer(this.parts.body, text);
+    this.node.classList.toggle("answer--live", live && text !== "");
   }
 
   // the text so far stays, the cursor goes: a run that awaits the farmer has no answer yet
   settleAnswer() {
-    this.parts.answer.classList.remove("turn__answer--live");
+    this.node.classList.remove("answer--live");
   }
 
   showProblem(text) {
-    follow(() => {
-      this.parts.problem.textContent = text;
-      this.parts.problem.hidden = false;
-    });
+    this.parts.problem.textContent = text;
+    this.parts.problem.hidden = false;
   }
 
   hideProblem() {
@@ -482,10 +407,8 @@ class Turn {
   }
 
   showMeta(text, title) {
-    follow(() => {
-      this.parts.meta.textContent = text;
-      this.parts.meta.title = title;
-    });
+    this.parts.meta.textContent = text;
+    this.parts.meta.title = title;
   }
 
   askDecision(actions) {
@@ -495,14 +418,13 @@ class Turn {
       item.textContent = describeAction(action);
       return item;
     });
-    follow(() => {
-      this.parts.actions.replaceChildren(...items);
-      this.buttons.forEach((button) => (button.disabled = false));
-      this.parts.confirm.hidden = false;
-    });
+    this.parts.actions.replaceChildren(...items);
+    this.buttons.forEach((button) => (button.disabled = false));
+    this.parts.confirm.hidden = false;
   }
 
   closeDecision(approved) {
+    this.node.focus({ preventScroll: true }); // the pressed button goes away with its group
     this.buttons.forEach((button) => (button.disabled = true));
     this.parts.confirm.hidden = true;
     this.log(approved ? "Ви сказали «так»" : "Ви сказали «ні»", "note");
@@ -624,6 +546,7 @@ function setAsking(value) {
 
 function refreshSend() {
   byId("ask-button").disabled = asking || byId("question").value.trim() === "";
+  byId("new-chat").disabled = asking;
 }
 
 function fitComposer() {
@@ -715,11 +638,12 @@ function contractIdOf(fileName) {
 
 // a contract on its way to the shelf, in the thread
 class FileCard {
-  constructor(name) {
+  constructor(name, signal) {
+    this.signal = signal; // signed out: the card is gone, and the next farmer's shelf is not its
     this.node = fromTemplate("file-template");
     this.node.querySelector(".file__name").textContent = name;
     this.status = this.node.querySelector(".file__status");
-    addToThread(this.node);
+    byId("uploads").append(this.node);
   }
 
   show(text, stage = "", state = "") {
@@ -729,9 +653,14 @@ class FileCard {
   }
 
   showJob(job) {
+    if (this.signal.aborted) {
+      return;
+    }
     if (job.status === "done") {
       this.show(`На полиці як ${job.contract_id} · пунктів: ${job.clauses ?? "?"}`, "filed", "done");
       announce("Договір на полиці.");
+      loadShelf();
+      setTimeout(() => this.node.remove(), UPLOAD_DONE_LINGER_MS);
     } else if (job.status === "failed" || job.status === "lost") {
       this.show(job.message ?? "Не вдалося прочитати договір.", job.stage, "failed");
     } else {
@@ -767,6 +696,9 @@ async function pollJob(card, job, signal) {
       return; // signed out: the card is gone, the job goes on on the server
     }
     const next = await jobNow(current, signal);
+    if (signal.aborted) {
+      return; // signed out while the poll was on its way
+    }
     misses = next === null ? misses + 1 : 0;
     if (misses >= JOB_POLL_MISSES) {
       throw new TypeError("no connection");
@@ -783,7 +715,7 @@ async function pollJob(card, job, signal) {
 
 async function uploadContract(file) {
   const { signal } = session;
-  const card = new FileCard(file.name);
+  const card = new FileCard(file.name, signal);
   card.show("Надсилаю…");
   const form = new FormData();
   form.append("contract_id", contractIdOf(file.name));
@@ -843,6 +775,10 @@ function useSample(event) {
 function start() {
   byId("login-form").addEventListener("submit", signIn);
   byId("sign-out").addEventListener("click", () => signOut());
+  byId("new-chat").addEventListener("click", () => {
+    clearConversation();
+    byId("question").focus();
+  });
   byId("ask-form").addEventListener("submit", ask);
   byId("question").addEventListener("keydown", sendOnEnter);
   byId("question").addEventListener("input", () => {
@@ -853,7 +789,11 @@ function start() {
   document.querySelectorAll("[data-sample]").forEach((chip) => {
     chip.addEventListener("click", useSample);
   });
-  showScreen(storedKey() !== "");
+  const signedIn = storedKey() !== "";
+  showScreen(signedIn);
+  if (signedIn) {
+    loadShelf();
+  }
 }
 
 document.addEventListener("DOMContentLoaded", start);

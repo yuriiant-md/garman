@@ -104,7 +104,16 @@ from src.api.cache import CachedAnswer, answer_key, grounds_fingerprint, keep, r
 from src.api.jobs import JOB_ID_PATTERN, Job, JobStage, JobStatus, read_job, save_job
 from src.api.keys import Caller
 from src.api.limits import charge, over_budget, over_rate, spent_today
-from src.api.schemas import AskRequest, AskResponse, ConfirmRequest, ErrorOut, JobOut, TokenOut
+from src.api.schemas import (
+    AskRequest,
+    AskResponse,
+    ConfirmRequest,
+    ContractOut,
+    ContractsOut,
+    ErrorOut,
+    JobOut,
+    TokenOut,
+)
 from src.api.service import FarmerDesk, Service, get_service, lifespan
 from src.api.stream import release, watched
 from src.api.uploads import (
@@ -120,7 +129,7 @@ from src.guardrails.output import WITHDRAWN_ANSWER, checked_answer, prompt_runs,
 from src.observability.metrics import CONTENT_TYPE, Metrics
 from src.observability.middleware import TRACE_HEADER, TRACE_STATE, ObservedRequests
 from src.observability.stages import StageClock, current_scope, stage_timings, timed
-from src.servers.contract_access import ID_PATTERN
+from src.servers.contract_access import ID_PATTERN, ContractShelf
 
 STATIC_DIR = Path(__file__).parent / "static"  # the demo page (#59) and its files
 # the page runs only its own files: no inline code, nothing from another host, never in a frame.
@@ -223,6 +232,7 @@ def create_app() -> FastAPI:
     )
     app.add_api_route("/confirm", confirm_action, methods=["POST"])
     app.add_api_route("/contracts", upload_contract, methods=["POST"], status_code=202)
+    app.add_api_route("/contracts", list_contracts, methods=["GET"])
     app.add_api_route("/jobs/{job_id}", job_status, methods=["GET"])
     app.add_api_route("/metrics", metrics_page, methods=["GET"], include_in_schema=False)
     app.add_api_route("/", demo_page, methods=["GET", "HEAD"], include_in_schema=False)
@@ -401,6 +411,18 @@ async def _queued_job(service: Service, who: Caller, contract_id: str) -> Job:
             headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
         ) from None
     return job
+
+
+async def list_contracts(who: CallerDep, desk: DeskDep) -> ContractsOut:
+    """The farmer's own contracts, each with its clauses, for the page beside the chat (#67).
+
+    Counted against the key's rate limit, as it reads every PDF: the page lists at sign-in and
+    after an upload, not on a timer. In a thread, as reading is sync. A farmer is served only
+    with a folder (`farmers_in`), so a folder gone while serving is a fault: a logged 500."""
+    shelf = ContractShelf(desk.contracts.parent, who.farmer, desk.identity)
+    found = await asyncio.to_thread(shelf.contracts)
+    contracts = tuple(ContractOut(**item.model_dump()) for item in found)
+    return ContractsOut(farmer=who.farmer, contracts=contracts)
 
 
 async def job_status(

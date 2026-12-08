@@ -106,6 +106,25 @@ class JobOut(BaseModel):
         return cls.model_validate(job.model_dump(exclude={"farmer", "created_at"}))
 
 
+class ContractOut(BaseModel):
+    """One contract on the farmer's shelf (#67): what the page lists beside the chat."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    contract_id: str
+    clauses: int  # numbered, that an answer can cite
+    note: str | None  # why a contract has no clauses: a scan, a broken file
+
+
+class ContractsOut(BaseModel):
+    """GET /contracts: the key's farmer's own contracts, by id."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    farmer: str  # the key's own farmer: the page names whose shelf it shows
+    contracts: tuple[ContractOut, ...]
+
+
 class TokenOut(BaseModel):
     """A `token` event: the text as the farmer reads it, of the model call `step`."""
 

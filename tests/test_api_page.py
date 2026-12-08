@@ -4,7 +4,10 @@ No service on app.state: the page and its files are served without Redis, a key 
 Only the sign-in probe builds a service, to check what the page relies on.
 """
 
+import json
 import re
+import shutil
+import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -20,8 +23,9 @@ from tests.test_api import make_desk, serve
 
 # what app.js may call: the endpoints a curl or a later bot calls too
 PUBLIC_ENDPOINTS = frozenset({"/ask/stream", "/confirm", "/contracts", "/jobs/"})
-ASSETS = ("app.js", "style.css", "favicon.svg")
-SVG_NAMESPACE = 'xmlns="http://www.w3.org/2000/svg"'
+ASSETS = ("answer.css", "answer.js", "app.js", "shelf.js", "style.css", "favicon.svg")
+SCRIPTS = ("answer.js", "app.js", "shelf.js")
+SVG_NAMESPACE = "http://www.w3.org/2000/svg"  # an xmlns or createElementNS: a name, not a fetch
 # a path in a JS string: "/ask/stream", '/jobs/', `/contracts`
 JS_PATH = re.compile(r"""["'`](/[a-z][a-z/]*)["'`]""")
 # an entry of app.js's map of routes (`ask: "/ask/stream",`) and a call through it, with its
@@ -40,7 +44,9 @@ CONTRACT_ID_MAX_JS = re.compile(r"CONTRACT_ID_MAX = (\d+);")
 ID_PATTERN_MAX = re.compile(r"\{0,(\d+)\}$")
 # the line after which app.js folds an answer: the marker of the prompt and of brief.py (#62)
 DETAILS_MARKER_JS = re.compile(r'^const DETAILS_MARKER = "([^"]+)";', re.MULTILINE)
-# the bullets app.js draws as a list: the class in LIST_ITEM's first group, /^\s*(?:([-*•])…
+# what answer.js marks in an answer (#67): **bold**, a clause or an article, a sum in hryvnias
+MARKS_JS = re.compile(r"^const MARKS = /(.+)/;$", re.MULTILINE)
+# the bullets answer.js draws as a list: the class in LIST_ITEM's first group, /^\s*(?:([-*•])…
 LIST_BULLETS_JS = re.compile(r"^const LIST_ITEM = /\^\\s\*\(\?:\(\[([^\]]+)\]\)", re.MULTILINE)
 
 pytestmark = pytest.mark.anyio
@@ -96,7 +102,7 @@ async def test_page_files_are_served(client: httpx.AsyncClient, name: str) -> No
 
 async def test_page_calls_only_public_api_endpoints(client: httpx.AsyncClient) -> None:
     paths = (await client.get("/openapi.json")).json()["paths"]
-    script = _text("app.js")
+    script = "\n".join(_text(name) for name in SCRIPTS)  # the map is app.js's, the calls anywhere
 
     api = dict(API_ENTRY.findall(script))
     calls = FETCH_CALL.findall(script)
@@ -132,8 +138,9 @@ def test_page_has_no_inline_code_the_policy_would_block() -> None:
     assert not INLINE_STYLE.search(html)
 
 
-def test_page_never_writes_the_models_text_as_html() -> None:
-    script = _text("app.js")
+@pytest.mark.parametrize("name", SCRIPTS)
+def test_page_never_writes_the_models_text_as_html(name: str) -> None:
+    script = _text(name)
 
     assert "innerHTML" not in script
     assert "insertAdjacentHTML" not in script
@@ -176,18 +183,89 @@ def test_contract_id_of_a_file_name_is_no_longer_than_the_service_takes() -> Non
 
 def test_page_folds_an_answer_at_the_marker_the_prompt_writes() -> None:
     # Act
-    js = DETAILS_MARKER_JS.search(_text("app.js"))
+    js = DETAILS_MARKER_JS.search(_text("answer.js"))
 
     # Assert: the page, brief.py and the prompt name one marker, so the fold is where the
     # prompt puts it and where the length check stops counting
-    assert js, "DETAILS_MARKER not found in app.js"
+    assert js, "DETAILS_MARKER not found in answer.js"
     assert js.group(1) == DETAILS_MARKER
 
 
 def test_page_draws_as_a_list_every_point_the_brief_check_counts() -> None:
     # Act
-    js = LIST_BULLETS_JS.search(_text("app.js"))
+    js = LIST_BULLETS_JS.search(_text("answer.js"))
 
     # Assert: a line brief.py counts as a point is a list item on the page, and no other
-    assert js, "LIST_ITEM not found in app.js"
+    assert js, "LIST_ITEM not found in answer.js"
     assert set(js.group(1)) == set(BULLETS)
+
+
+def test_page_marks_with_no_lookbehind_old_safari_cannot_parse() -> None:
+    """Safari before 16.4 (iOS 15) throws on (?<!…) or (?<=…): answer.js would not load at all."""
+    line = MARKS_JS.search(_text("answer.js"))
+    assert line, "MARKS not found in answer.js"
+
+    assert "(?<" not in line.group(1)
+
+
+def _marks() -> re.Pattern[str]:
+    js = MARKS_JS.search(_text("answer.js"))
+    assert js, "MARKS not found in answer.js"
+    return re.compile(js.group(1))  # its syntax is common to JS and Python
+
+
+MARKED = [
+    ("Ціна 9 400 грн/т (п. 3.1).", ["9 400 грн/т", "п. 3.1"]),
+    ("На 500 т це −125 000 грн.", ["−125 000 грн"]),
+    ("Пеня за ст. 625 ЦК, п.6.1 і п. 7.3.2.", ["ст. 625", "п.6.1", "п. 7.3.2"]),
+    ("Разом 1,2 млн грн, а ще 9400грн і 12 500,50 грн.", ["1,2 млн грн", "9400грн", "12 500,50 грн"]),
+    ("**Важливо:** оплата за 3 дні.", ["**Важливо:**"]),
+    ("500 т, 10 %, 2025 року, ±5 %: без позначок.", []),
+    ("Ст. 625 ЦК і П. 4.2 з великої літери.", ["Ст. 625", "П. 4.2"]),
+]
+
+
+@pytest.mark.parametrize(("text", "marked"), MARKED)
+def test_page_marks_the_clauses_and_the_sums_of_an_answer(text: str, marked: list[str]) -> None:
+    # Act: a JS split keeps the captured marks at the odd places, as re.split does
+    parts = _marks().split(text)
+
+    # Assert
+    assert parts[1::2] == marked
+
+
+def test_page_loads_its_answer_rendering_before_the_page_script() -> None:
+    html = _text("index.html")
+
+    assert html.index('src="/static/answer.js"') < html.index('src="/static/app.js"')
+
+
+def test_page_names_the_product_in_latin_letters() -> None:
+    html = _text("index.html")
+
+    assert "<title>Garman</title>" in html
+    assert "Гарман" not in html + "".join(_text(name) for name in SCRIPTS)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="no node to run the page's script")
+def test_the_browser_engine_marks_the_samples_as_python_does() -> None:
+    """The check above reads the pattern with Python's re; node runs answer.js's own line, so a
+    syntax only JS refuses, or a class JS reads otherwise, fails here."""
+    # Arrange
+    line = MARKS_JS.search(_text("answer.js"))
+    assert line, "MARKS not found in answer.js"
+    script = (
+        f"const MARKS = /{line.group(1)}/;"
+        "const cases = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(cases.map((text) => text.split(MARKS).filter((_, i) => i % 2))));"
+    )
+    texts = [text for text, _ in MARKED]
+
+    # Act
+    run = subprocess.run(  # node from PATH and our own script, no shell
+        ["node", "-e", script, json.dumps(texts)],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+
+    # Assert
+    assert json.loads(run.stdout) == [marked for _, marked in MARKED]

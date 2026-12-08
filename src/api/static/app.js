@@ -56,7 +56,13 @@ const STOP_NOTES = Object.freeze({
 });
 
 const CITATION = /(\*\*[^*\n]+\*\*|п\.\s?\d+(?:\.\d+)*|ст\.\s?\d+(?:-\d+)?)/;
-const LIST_ITEM = /^\s*(?:([-*•])|(\d+)[.)])\s+(.*)$/;
+// the bullets are those src/agents/brief.py counts as points (BULLETS)
+const LIST_ITEM = /^\s*(?:([-–*•])|(\d+)[.)])\s+(.*)$/;
+// the line after which an answer's details begin (#62): the prompt writes it, the service's
+// length check (src/agents/brief.py) stops there; the page folds what follows
+const DETAILS_MARKER = "Детальніше:";
+const DETAILS_LINE = new RegExp(`^[ \\t]*${DETAILS_MARKER}`, "m");
+const DETAILS_LABEL = "Детальніше";
 
 const byId = (id) => document.getElementById(id);
 
@@ -302,6 +308,25 @@ function failureText(error) {
 // --- the answer as text: paragraphs, lists, bold and the citations marked, built from nodes
 
 function renderAnswer(box, text) {
+  const found = DETAILS_LINE.exec(text);
+  const rest = found === null ? "" : text.slice(found.index + found[0].length);
+  // no fold until something stands under the marker: a streamed answer may stop right at it
+  if (rest.trim() === "") {
+    box.replaceChildren(...blocksOf(found === null ? text : text.slice(0, found.index)));
+    return;
+  }
+  // the answer is drawn anew with each streamed piece: a fold the farmer opened stays open
+  const details = document.createElement("details");
+  details.className = "turn__details";
+  details.open = box.querySelector(".turn__details")?.open ?? false;
+  const summary = document.createElement("summary");
+  summary.className = "turn__more";
+  summary.textContent = DETAILS_LABEL;
+  details.append(summary, ...blocksOf(rest));
+  box.replaceChildren(...blocksOf(text.slice(0, found.index)), details);
+}
+
+function blocksOf(text) {
   const blocks = [];
   let list = null;
   for (const line of text.split("\n")) {
@@ -320,7 +345,7 @@ function renderAnswer(box, text) {
       blocks.push(inline("p", line.replace(/^#+\s*/, "")));
     }
   }
-  box.replaceChildren(...blocks);
+  return blocks;
 }
 
 function inline(tag, text) {

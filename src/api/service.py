@@ -62,7 +62,12 @@ from src.agents.faults import FaultPlan, model_fault_plan
 from src.agents.feedback import FeedbackStore
 from src.agents.graph import Agent
 from src.agents.limits import AgentConfig, load_agent_config
-from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
+from src.agents.mcp_tools import (
+    AGENT_PROMPT_PATH,
+    McpConnection,
+    garman_servers,
+    system_prompt,
+)
 from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
 from src.agents.model import AnthropicChatModel, ChatModel, ModelChoice, anthropic_client
 from src.agents.profile import PROFILE_PATH, ProfileStore
@@ -100,7 +105,6 @@ from src.servers.contract_access import ID_PATTERN, ContractShelf
 from src.servers.contracts_server import CONTRACTS_DIR_ENV, DEFAULT_CONTRACTS_DIR
 from src.tools.playbook import PLAYBOOKS_DIR, RATES_PATH
 
-AGENT_PROMPT_PATH = Path("prompts/agent_v5.md")  # the prompt of the stage 3 runs
 TRACES_DIR = Path("data/traces")  # the farmers' questions: never in git
 WORKER_THREADS = 32  # the local tools, the SQLite reads, and room for abandoned tool calls
 FARMER_FOLDER = re.compile(ID_PATTERN)

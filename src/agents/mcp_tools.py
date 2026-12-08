@@ -53,6 +53,8 @@ from src.extraction.prompts import VERSION_PATTERN
 from src.servers.contracts_server import FARMER_ENV
 
 REPO = Path(__file__).resolve().parents[2]
+# the agent's prompt: the service (src/api) and make agent both run it, so one path for both
+AGENT_PROMPT_PATH = Path("prompts/agent_v6.md")
 START_TIMEOUT_S = 30  # both servers start in ~1.5 s; a server that never answers must not hang
 CLOSE_TIMEOUT_S = 10  # to close every server; then the closing is cancelled
 GARMAN_SERVERS = {

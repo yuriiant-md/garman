@@ -327,11 +327,13 @@ svg path {
   user-select: none;
 }
 
-.turn__status::-webkit-details-marker {
+.turn__status::-webkit-details-marker,
+.turn__more::-webkit-details-marker {
   display: none;
 }
 
-.turn__status::after {
+.turn__status::after,
+.turn__more::after {
   width: 6px;
   height: 6px;
   border-right: 1.5px solid currentcolor;
@@ -341,7 +343,8 @@ svg path {
   transition: transform 0.15s var(--ease);
 }
 
-.turn__steps[open] .turn__status::after {
+.turn__steps[open] .turn__status::after,
+.turn__details[open] .turn__more::after {
   transform: rotate(45deg);
 }
 
@@ -405,6 +408,26 @@ svg path {
 
 .turn__answer strong {
   font-weight: 650;
+}
+
+/* an answer's details (#62): folded under the points, opened by the farmer */
+.turn__details > * + * {
+  margin-top: 0.75em;
+}
+
+.turn__more {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.turn__more:hover {
+  color: var(--ink);
 }
 
 .turn__answer--live > :last-child::after {

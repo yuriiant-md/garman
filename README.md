@@ -353,7 +353,7 @@ What it misses, honestly: a surname written alone, with no first name, initials 
 
 ### The agent as an MCP client
 
-The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v5.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
+The stage 3 agent does not import these functions: it starts both servers as subprocesses and calls their tools through an MCP client (`src/agents/mcp_tools.py`). Each server starts once per session, not per call. The agent takes each tool's description, argument schema and version from the server, so the trace records which version answered (`tool_version`), and the servers' instructions are added to the agent's prompt (`prompts/agent_v6.md`). A refusal (a 403 for another farmer's contract, a bad argument) reaches the model as the server's own text, marked as an error; the prompt tells the model not to look for a workaround and to explain the refusal to the farmer. A server process gets only the farmer's id and a short safe list of variables (PATH, HOME, ...), never the API key.
 
 Tests: `tests/test_agent_mcp_tools.py`, both servers in memory with a scripted model, and once as subprocesses.
 
@@ -762,7 +762,8 @@ prompts/
   agent_v2.md              the agent's prompt of the run of 25.11: when to search, dated citations
   agent_v3.md              the agent's prompt of the run of 26.11: v2 + the memory
   agent_v4.md              the stage 3 agent's system prompt: v3 + the farmer's corrections
-  agent_v5.md              the stage 3 agent's system prompt: v4 + quotes checked by check_quotes; the MCP servers' instructions are added to it
+  agent_v5.md              the stage 3 agent's prompt of the runs of 03.12–07.12: v4 + quotes checked by check_quotes
+  agent_v6.md              the agent's system prompt: v5 + a short answer (#62): 1–3 points, ≤ 600 characters before «Детальніше:»; the MCP servers' instructions are added to it
   summary_v1.md            the summary of the oldest turns of a dialogue over its cap
   CHANGELOG.md             what changed between versions and why
 tools/                     stage 3 tool descriptions the model reads: <name>.yaml with a version + CHANGELOG.md
@@ -829,6 +830,7 @@ src/agents/                stage 3 agent: a LangGraph loop of model and tool cal
   profile_tool.py          remember_fact and forget_fact, after the farmer's yes
   conversation.py          a conversation: the dialogue and the profile given to each request
   tasks.py                 the task set's schema and its checks in plain Python
+  brief.py                 the short shape of an answer (#62): points, characters, «Детальніше:»; measured apart from passed
   runner.py                runs the task set: an agent per task, the farmer's answers, a folder per run
 src/rag/
   sources.py               reads and checks data/rag_sources.csv: types, articles of each law, course minimums

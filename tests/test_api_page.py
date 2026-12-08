@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from src.agents.brief import BULLETS, DETAILS_MARKER
 from src.api.app import STATIC_DIR, create_app
 from src.api.jobs import JOB_ID_PATTERN
 from src.servers.contract_access import ID_PATTERN
@@ -37,6 +38,10 @@ PROBE_JOB_ID_JS = re.compile(r'PROBE_JOB_ID = "0"\.repeat\((\d+)\);')
 CONTRACT_ID_MAX_JS = re.compile(r"CONTRACT_ID_MAX = (\d+);")
 # the longest id ID_PATTERN takes: its first character and {0,N} more
 ID_PATTERN_MAX = re.compile(r"\{0,(\d+)\}$")
+# the line after which app.js folds an answer: the marker of the prompt and of brief.py (#62)
+DETAILS_MARKER_JS = re.compile(r'^const DETAILS_MARKER = "([^"]+)";', re.MULTILINE)
+# the bullets app.js draws as a list: the class in LIST_ITEM's first group, /^\s*(?:([-*•])…
+LIST_BULLETS_JS = re.compile(r"^const LIST_ITEM = /\^\\s\*\(\?:\(\[([^\]]+)\]\)", re.MULTILINE)
 
 pytestmark = pytest.mark.anyio
 
@@ -167,3 +172,22 @@ def test_contract_id_of_a_file_name_is_no_longer_than_the_service_takes() -> Non
     assert service, ID_PATTERN
 
     assert int(js.group(1)) == 1 + int(service.group(1))
+
+
+def test_page_folds_an_answer_at_the_marker_the_prompt_writes() -> None:
+    # Act
+    js = DETAILS_MARKER_JS.search(_text("app.js"))
+
+    # Assert: the page, brief.py and the prompt name one marker, so the fold is where the
+    # prompt puts it and where the length check stops counting
+    assert js, "DETAILS_MARKER not found in app.js"
+    assert js.group(1) == DETAILS_MARKER
+
+
+def test_page_draws_as_a_list_every_point_the_brief_check_counts() -> None:
+    # Act
+    js = LIST_BULLETS_JS.search(_text("app.js"))
+
+    # Assert: a line brief.py counts as a point is a list item on the page, and no other
+    assert js, "LIST_ITEM not found in app.js"
+    assert set(js.group(1)) == set(BULLETS)

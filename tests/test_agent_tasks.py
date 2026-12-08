@@ -18,6 +18,7 @@ from src.agents.tasks import (
     FeedbackStep,
     Task,
     TaskKind,
+    TaskResult,
     TaskRun,
     TaskSet,
     ToolCalls,
@@ -859,6 +860,56 @@ def test_a_run_with_a_turn_more_or_less_than_the_earlier_sessions_is_a_runner_bu
 
     with pytest.raises(ValueError, match="1 earlier turns, the run has 0"):
         check_task(memory, run())
+
+
+# --- the short shape of an answer (#62): a measure of its own, apart from passed
+
+
+def test_an_answer_in_points_has_no_brief_failures() -> None:
+    # Arrange
+    answer = "- Оплата протягом 3 банківських днів (п. 6.1).\n- Рахунок — за 1 день до неї."
+
+    # Act
+    result = check_task(task(), run(trace(answer=answer)))
+
+    # Assert
+    assert result.passed
+    assert result.brief_failures == ()
+
+
+def test_an_answer_in_prose_passes_the_task_but_fails_the_brief() -> None:
+    # Act: the default answer of trace() is one sentence with no point
+    result = check_task(task(), run(trace()))
+
+    # Assert
+    assert result.passed
+    assert result.brief_failures == ("the brief has no point",)
+
+
+@pytest.mark.parametrize(
+    ("stop", "answer"),
+    [
+        (StopReason.ERROR, None),
+        (StopReason.BUDGET, "Встиг прочитати лише п. 6.1: оплата за 3 дні."),  # a partial answer
+    ],
+)
+def test_only_a_final_answer_is_held_to_the_brief(stop: StopReason, answer: str | None) -> None:
+    # Act
+    result = check_task(task(Checks(stop=stop)), run(trace(answer=answer, stop=stop)))
+
+    # Assert: None is "not checked", apart from () "checked and kept"
+    assert result.brief_failures is None
+
+
+def test_a_result_written_before_the_brief_check_reads_as_not_checked() -> None:
+    # Arrange: a line of results.jsonl of a run before #62 has no brief_failures
+    line = check_task(task(), run(trace())).model_dump_json(exclude={"brief_failures"})
+
+    # Act
+    result = TaskResult.model_validate_json(line)
+
+    # Assert
+    assert result.brief_failures is None
 
 
 # --- the repo's task set

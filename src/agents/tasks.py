@@ -50,6 +50,7 @@ from pydantic import (
     model_validator,
 )
 
+from src.agents.brief import brief_failures
 from src.agents.faults import FaultKind
 from src.agents.feedback import CorrectionText, Rating
 from src.agents.limits import AgentConfig, Limits, StopReason
@@ -287,6 +288,9 @@ class TaskResult(_Frozen):
     latency_s: float
     answer: str | None
     thread_id: str
+    # the short shape of a final answer (#62): measured apart, it does not fail the task;
+    # None is "not checked" (no final answer, or a run before #62), () is "checked and kept"
+    brief_failures: tuple[str, ...] | None = None
 
 
 def check_task(task: Task, run: TaskRun) -> TaskResult:
@@ -325,7 +329,15 @@ def check_task(task: Task, run: TaskRun) -> TaskResult:
         latency_s=last.latency_s,
         answer=last.answer,
         thread_id=last.thread_id,
+        brief_failures=_brief_failures(last),
     )
+
+
+def _brief_failures(last: Trace) -> tuple[str, ...] | None:
+    """Only a final answer is held to the brief: a partial one or none had no room for it."""
+    if last.stop_reason is not StopReason.ANSWERED or last.answer is None:
+        return None
+    return tuple(brief_failures(last.answer))
 
 
 def _calls(trace: Trace) -> tuple[ToolCall, ...]:

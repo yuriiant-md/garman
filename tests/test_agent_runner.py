@@ -18,6 +18,7 @@ from src.agents.runner import (
     SUMMARY_NAME,
     TRACES_NAME,
     RunnerSetup,
+    metric_rows,
     run_task,
     run_tasks,
     summarize,
@@ -504,3 +505,37 @@ def test_the_metrics_of_a_run() -> None:
     assert summary.cost_usd == pytest.approx(0.010)
     assert summary.cost_per_task_usd == pytest.approx(0.0025)
     assert summary.latency_p50_s == 3.0
+
+
+BRIEF_ROW = "Коротка форма відповіді"
+
+
+def test_the_summary_counts_the_final_answers_that_keep_the_brief_and_names_the_rest() -> None:
+    # Arrange: t03 was cut by the budget, so its answer was not checked
+    results = [
+        result("t01", brief_failures=()),
+        result("t02", brief_failures=("the brief has no point",)),
+        result("t03", brief_failures=None, stop_reason=StopReason.BUDGET),
+        result("t04", brief_failures=("the brief has 4 points, at most 3",)),
+    ]
+
+    # Act
+    summary = summarize(results)
+    rows = dict(metric_rows(summary))
+
+    # Assert
+    assert (summary.brief_checked, summary.brief_failed) == (3, ("t02", "t04"))
+    assert rows[BRIEF_ROW] == "1 з 3 відповідей (не тримають: t02, t04)"
+
+
+def test_a_run_where_every_answer_keeps_the_brief_names_no_task() -> None:
+    rows = dict(metric_rows(summarize([result("t01", brief_failures=())])))
+
+    assert rows[BRIEF_ROW] == "1 з 1 відповідей"
+
+
+def test_a_run_before_the_brief_check_says_it_was_not_checked() -> None:
+    # Arrange: results.jsonl of a v5 run has no brief_failures at all
+    rows = dict(metric_rows(summarize([result("t01"), result("t02")])))
+
+    assert rows[BRIEF_ROW] == "не перевірялась"

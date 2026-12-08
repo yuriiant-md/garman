@@ -23,6 +23,7 @@ from src.agents.faults import (
     run_guarded,
 )
 from src.agents import mcp_tools
+from src.agents.brief import DETAILS_MARKER, MAX_BRIEF_CHARS, MAX_POINTS
 from src.agents.graph import Agent
 from src.agents.limits import Limits, StopReason
 from src.agents.mcp_tools import (
@@ -632,6 +633,28 @@ def test_the_agent_prompt_v5_keeps_every_rule_of_v4_and_adds_the_quotes() -> Non
     assert v5.text.startswith(v4.rstrip())  # v5 = v4 + a section: no rule of v4 changed
     for must in ("# Quotes", "check_quotes", "verified: true", "`removed`", "without quotation"):
         assert must in v5.text
+
+
+V5_ANSWER_RULE = "- Answer in Ukrainian, briefly and plainly, for a farmer."
+V6_ANSWER_RULE = "- Answer in the shape `# Answer` below gives."
+
+
+def test_the_agent_prompt_v6_keeps_every_rule_of_v5_and_adds_the_answer_shape() -> None:
+    # Arrange
+    v5 = load_prompt(PROMPTS / "agent_v5.md").text
+    v6 = load_prompt(PROMPTS / "agent_v6.md")
+
+    # Act: v6 = v5 with its answer rule pointing to a new section at the end
+    rules, section = v6.text.split("\n# Answer\n")
+
+    # Assert: no other rule of v5 changed, and the section states the shape brief.py checks
+    assert v6.version == "v6"
+    assert V5_ANSWER_RULE in v5
+    assert rules.rstrip() == v5.rstrip().replace(V5_ANSWER_RULE, V6_ANSWER_RULE)
+    for must in (f"`{DETAILS_MARKER}`", f"1 to {MAX_POINTS} points", f"{MAX_BRIEF_CHARS} characters"):
+        assert must in section
+    for must in ("«Звісно»", "repeat the question", "every difference with its quote"):
+        assert must in section
 
 
 # --- a server that lists its tools in pages

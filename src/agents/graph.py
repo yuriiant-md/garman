@@ -486,9 +486,10 @@ class Agent:
         return (ModelChoice(self.model_name, self.model, self.prices), *self.fallbacks)
 
     def _limits_at(self, level: int) -> Limits:
-        """The limits while the chain's model number `level` thinks: its own cost limit, if any."""
-        own = self._chain[level].max_cost_usd
-        return self.limits if own is None else self.limits.model_copy(update={"max_cost_usd": own})
+        """The limits while the chain's model number `level` thinks: its own, where it has any."""
+        choice = self._chain[level]
+        own = {"max_cost_usd": choice.max_cost_usd, "max_tokens": choice.max_tokens}
+        return self.limits.model_copy(update={k: v for k, v in own.items() if v is not None})
 
     def _after_turn(
         self,

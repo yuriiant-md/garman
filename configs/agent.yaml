@@ -5,13 +5,16 @@
 model: haiku-5.5
 # The service's fallback (#52, src/agents/graph.py): when haiku-5.5 is still down after the SDK's
 # retries (timeout, 429, 5xx), haiku-4.5 makes the step again and the rest of the run. It costs
-# ten times as much (1.0 / 5.0 USD per 1M): one call with ≈ 16.5K tokens of prompt and tool specs
-# is ≈ 0.017 USD, over max_cost_usd below, so it has its own limit: 0.12 USD lets max_tokens
-# (≈ 0.1 USD of input on haiku-4.5) stop it first, as on haiku-5.5. The CLI runs of stage 3
-# (make agent-tasks) run without a fallback.
+# ten times as much (1.0 / 5.0 USD per 1M) and counts the same prompt and tool specs as ≈ 49K
+# tokens, not the ≈ 16.5K of haiku-5.5 (the live drill of 09.12, results/stage4/drill/): under the
+# agent's 100K it stopped after two tools, before the clause that answers. So it has limits of its
+# own: 300K tokens, six calls; and 0.12 USD, which the prompt cache keeps it under (the first call
+# writes ≈ 49K at 1.25 × 1.0 USD per 1M ≈ 0.061 USD, each next one reads them for ≈ 0.005 USD).
+# The CLI runs of stage 3 (make agent-tasks) run without a fallback.
 fallback:
   model: haiku-4.5
   max_cost_usd: 0.12
+  max_tokens: 300000
 limits:
   max_steps: 8            # model calls per request; a farmer's question needs 2-4
   max_tokens: 100000      # input + output summed over every call: the tokens paid for

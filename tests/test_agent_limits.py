@@ -132,7 +132,16 @@ def test_the_fallback_names_its_model_and_its_own_cost_limit(tmp_path: Path) -> 
     fallback = load_agent_config(write(tmp_path, text)).fallback
 
     assert fallback is not None
-    assert (fallback.model, fallback.max_cost_usd) == ("haiku-4.5", 0.12)
+    assert (fallback.model, fallback.max_cost_usd, fallback.max_tokens) == ("haiku-4.5", 0.12, None)
+
+
+def test_the_fallback_may_have_its_own_token_limit(tmp_path: Path) -> None:
+    text = VALID + "fallback:\n  model: haiku-4.5\n  max_cost_usd: 0.12\n  max_tokens: 300000\n"
+
+    fallback = load_agent_config(write(tmp_path, text)).fallback
+
+    assert fallback is not None
+    assert fallback.max_tokens == 300_000
 
 
 def test_without_a_fallback_section_there_is_none(tmp_path: Path) -> None:
@@ -145,6 +154,10 @@ def test_the_repository_config_falls_back_to_another_section_of_models_yaml() ->
     assert config.fallback is not None
     assert config.fallback.model in MODELS
     assert config.fallback.model != config.model
+    # Haiku 4.5 reads ≈ 49K tokens a call where Haiku 5.5 reads ≈ 16.5K (drill of 09.12): with the
+    # agent's 100K it stopped after two tools, before the clause that answers
+    assert config.fallback.max_tokens is not None
+    assert config.fallback.max_tokens > config.limits.max_tokens
 
 
 @pytest.mark.parametrize(
@@ -154,8 +167,9 @@ def test_the_repository_config_falls_back_to_another_section_of_models_yaml() ->
         ("  model: haiku-5.5\n  max_cost_usd: 0.12\n", "the main model"),
         ("  model: haiku-4.5\n  max_cost_usd: 0\n", "agent.yaml"),
         ("  model: haiku-4.5\n", "agent.yaml"),
+        ("  model: haiku-4.5\n  max_cost_usd: 0.12\n  max_tokens: 0\n", "agent.yaml"),
     ],
-    ids=["unknown section", "the main model again", "no money", "no limit"],
+    ids=["unknown section", "the main model again", "no money", "no limit", "no tokens"],
 )
 def test_a_broken_fallback_is_an_error(tmp_path: Path, fallback: str, says: str) -> None:
     path = write(tmp_path, f"{VALID}fallback:\n{fallback}")

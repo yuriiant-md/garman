@@ -822,6 +822,11 @@ async def test_the_fallback_runs_on_the_same_pool_with_its_own_timeout_and_retri
     async with anthropic.AsyncAnthropic(api_key="test", timeout=1, max_retries=0) as client:
         [choice] = fallback_models(settings, client)
 
+        assert (choice.max_cost_usd, choice.max_tokens) == (
+            settings.max_cost_usd,
+            settings.max_tokens,
+        )
+        assert settings.max_tokens is not None
         assert isinstance(choice.model, AnthropicChatModel)
         own = choice.model.client
         assert (own.timeout, own.max_retries) == (

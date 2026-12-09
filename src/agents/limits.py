@@ -109,13 +109,15 @@ class MemoryConfig(BaseModel):
 
 
 class FallbackConfig(BaseModel):
-    """The model the agent thinks with when its own is down (#52), and its own cost limit: a
-    dearer model would stop at the main model's limit after its first call."""
+    """The model the agent thinks with when its own is down (#52), and its own limits: a dearer
+    model would stop at the main model's cost limit after its first call, and one that counts the
+    same prompt as more tokens at its token limit before the tool that answers."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str  # a section of configs/models.yaml, not the main model's
     max_cost_usd: float = Field(gt=0)
+    max_tokens: int | None = Field(default=None, gt=0)  # None: the agent's own (limits)
 
 
 class AgentConfig(BaseModel):

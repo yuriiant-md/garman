@@ -142,8 +142,9 @@ class ModelChoice:
     name: str  # the models.yaml section: what the trace names
     model: ChatModel
     prices: tuple[float, float]  # USD per 1M input and output tokens
-    # the request's cost limit while this model thinks; None: the agent's own (limits.py)
+    # the request's cost and token limits while this model thinks; None: the agent's own
     max_cost_usd: float | None = None
+    max_tokens: int | None = None
 
 
 EPHEMERAL: CacheControlEphemeralParam = {"type": "ephemeral"}  # the 5-minute prompt cache

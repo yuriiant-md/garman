@@ -50,6 +50,7 @@ def with_fallback(
     *,
     limits: Limits = LIMITS,
     fallback_max_cost_usd: float | None = None,
+    fallback_max_tokens: int | None = None,
     model_faults: FaultPlan = NO_FAULTS,
     tools: tuple[AgentTool, ...] = (SEARCH,),
     clock: Clock | None = None,
@@ -69,6 +70,7 @@ def with_fallback(
                 model=fallback,
                 prices=FALLBACK_PRICES,
                 max_cost_usd=fallback_max_cost_usd,
+                max_tokens=fallback_max_tokens,
             ),
         ),
         model_faults=model_faults,
@@ -343,6 +345,29 @@ async def test_the_fallback_runs_under_its_own_cost_limit() -> None:
 async def test_without_a_limit_of_its_own_the_fallback_keeps_the_agents() -> None:
     limits = LIMITS.model_copy(update={"max_cost_usd": 0.005})
     fallback = FakeModel(turn("", ask(query="x"), tokens=(1000, 10)), turn("не дійде"))
+
+    trace = await with_fallback(FakeModel(OVERLOADED), fallback, limits=limits).run("?")
+
+    assert trace.stop_reason == StopReason.BUDGET
+
+
+async def test_the_fallback_runs_under_its_own_token_limit() -> None:
+    # Haiku 4.5 counts the same prompt as ≈ 3 times the tokens of Haiku 5.5 (drill of 09.12)
+    limits = LIMITS.model_copy(update={"max_tokens": 1500})
+    # the first fallback step alone (2010 tokens) is over the agent's limit, under the fallback's
+    fallback = FakeModel(turn("", ask(query="x"), tokens=(2000, 10)), turn("Знайшов."))
+
+    trace = await with_fallback(
+        FakeModel(OVERLOADED), fallback, limits=limits, fallback_max_tokens=10_000
+    ).run("?")
+
+    assert trace.stop_reason == StopReason.ANSWERED
+    assert trace.usage.steps == 2
+
+
+async def test_without_a_token_limit_of_its_own_the_fallback_keeps_the_agents() -> None:
+    limits = LIMITS.model_copy(update={"max_tokens": 1500})
+    fallback = FakeModel(turn("", ask(query="x"), tokens=(2000, 10)), turn("не дійде"))
 
     trace = await with_fallback(FakeModel(OVERLOADED), fallback, limits=limits).run("?")
 

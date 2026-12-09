@@ -167,6 +167,7 @@ class FallbackSettings:
     model: AnthropicConfig
     prices: tuple[float, float]
     max_cost_usd: float
+    max_tokens: int | None  # None: the agent's own
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,7 @@ def load_fallback(config: AgentConfig) -> FallbackSettings | None:
         model=load_anthropic_config(section=section),
         prices=load_prices(section=section),
         max_cost_usd=config.fallback.max_cost_usd,
+        max_tokens=config.fallback.max_tokens,
     )
 
 
@@ -239,7 +241,11 @@ def fallback_models(
         timeout=fallback.model.timeout_s, max_retries=fallback.model.max_retries
     )
     model = AnthropicChatModel(fallback.model, client=own)
-    return (ModelChoice(fallback.name, model, fallback.prices, fallback.max_cost_usd),)
+    return (
+        ModelChoice(
+            fallback.name, model, fallback.prices, fallback.max_cost_usd, fallback.max_tokens
+        ),
+    )
 
 
 @asynccontextmanager

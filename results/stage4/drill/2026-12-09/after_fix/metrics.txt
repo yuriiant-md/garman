@@ -1,0 +1,2 @@
+garman_runs_total{outcome="unavailable"} 2.0
+garman_provider_errors_total{kind="5xx"} 2.0

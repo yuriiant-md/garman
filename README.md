@@ -2,7 +2,7 @@
 
 English · [Українська](README.uk.md)
 
-A Telegram bot for farmers: it extracts the terms of a grain trader's contract, finds risks with a reference to the contract clause or the law, and helps compare offers. This is a course project that grows in stages; stages 1, 2 and 3 are ready for review: extracting deal terms from "dirty" texts and comparing paid models with a local one (stage 1), answers about the contract and the law with a source for every claim (stage 2), an agent that does a farmer's multi-step tasks through tools (stage 3).
+A Telegram bot for farmers: it extracts the terms of a grain trader's contract, finds risks with a reference to the contract clause or the law, and helps compare offers. This is a course project that grows in stages; stages 1 to 4 are ready for review: extracting deal terms from "dirty" texts and comparing paid models with a local one (stage 1), answers about the contract and the law with a source for every claim (stage 2), an agent that does a farmer's multi-step tasks through tools (stage 3), and that agent as a service (stage 4).
 
 Stage 1 grew in three steps. The first matrix compared Claude Haiku 4.5 with the local Lapa 12B; Lapa got about 27% accuracy on filled fields of the real contracts, so stage 1.2 replaced it with Qwen3 14B and added GPT-4o through OpenRouter as a second paid model. Stage 1.3 changed the schema: a contract may name several grades, each with its own price per tonne and its own quality limits (test weight, gluten, falling number, …), and added Claude Haiku 5.5, which became the main model (`REPORT.md`, stage 1, section 6). Since stage 1.3 the code has no local model: the course no longer requires one, and the local runs stay in `results/` as history. `make run` now runs the stage 1.3 matrix into `results/stage1_3/`. The earlier matrices stay in `results/stage1/` and `results/stage1_2/`; they were scored with the schema before grades, so they are re-read with the code of the `stage-1` tag (step 4).
 
@@ -10,7 +10,9 @@ Stage 2, RAG with citations, is ready: the corpus, the chunks, the search, the a
 
 Stage 3, agents, is ready: a LangGraph agent on Claude Haiku 5.5 that calls two MCP servers of its own (`contracts`, `calculators`), the stage 2 search and three tools with a side effect that wait for the farmer's yes in code; it has memory across sessions and takes the farmer's corrections ("MCP servers (stage 3)" and below). On 27 tasks, checked in plain Python with no LLM judge, three final runs passed 26, 26 and 27; 25 of 27 tasks passed in all three (pass^3 93%), with no action ever run without the farmer's yes.
 
-The stages are reported in Ukrainian in `REPORT.md`, the newest first; stage 4 so far holds the benchmark. `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. Both are in Ukrainian.
+Stage 4, the service, is ready: the agent behind a FastAPI API with an SSE stream, API keys, a rate limit and a day's budget per key and an answer cache in Redis, a fallback model, guardrails with a threat model, a trace with stages, `/metrics` and an alert, a contract upload as a background job, a benchmark and prompt caching (−75% of the cost), a page for the farmer, all started by one `docker compose up --build` ("Reproduce stage 4", "The service: architecture and API" and after).
+
+The stages are reported in Ukrainian in `REPORT.md`, the newest first. `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. Both are in Ukrainian.
 
 ## Reproduce stage 1
 
@@ -181,6 +183,63 @@ The paid LLM judge is not in `make`: it runs by hand or from CI (see "How answer
 The demo run of 01.12, `results/stage3/tasks/2026-12-01T12-16-13/`: 3 of 3 passed, $0.027, no action without the farmer's yes.
 
 Several runs become one table with pass^k, free: `uv run python -m scripts.summarize_agent_runs <run folder> <run folder> … --out <file>.md`; the final three are in `results/stage3/tasks/summary_2026-12-01.md`.
+
+## Reproduce stage 4
+
+### Requirements
+
+- [Docker](https://docs.docker.com/get-docker/) running, Compose 2.24 or newer, and about 3 GB of disk for the search models: the first start downloads them into a volume.
+- `.env` made from `.env.example` with two values: `ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS`, the hash of the service's own key. `make api-key FARMER=farmer_c` makes a key: it prints the key once, for the farmer to keep, and the `GARMAN_API_KEYS=farmer_c:<sha256>` line for `.env`. Keys live only in `.env`, which git ignores and the image never holds (`.dockerignore`); the service keeps only their sha256 (`src/api/keys.py`), and no key is in the code.
+- Optional: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALERT_CHAT_ID` for the alert to reach Telegram; without them it goes to the service's log.
+
+### One command
+
+```bash
+docker compose up --build    # or: make up
+```
+
+Then `http://127.0.0.1:8000/` is the farmer's page (sign in with the key `make api-key` printed) and `http://127.0.0.1:8000/docs` the API. In Docker the service serves `farmer_c`, whose contracts are synthetic and in git. What starts and in which order: "The service in Docker" below.
+
+### Make commands
+
+| Command | What it does | Needs a key |
+| --- | --- | --- |
+| `make up` | the whole service in Docker, as a fresh clone runs it: `docker compose up --build` | yes |
+| `make api-key FARMER=farmer_c` | a new API key of the service and its line for `.env`; restart the service after | no |
+| `make serve` | the service without Docker for the code (Qdrant and Redis still in Docker), every farmer in `data/raw/farmers/`; `http://127.0.0.1:8000/` | yes |
+| `make test` | all the tests, the API's included, offline (CI does the same) | no |
+| `make test-redis` | the limits and the cache on a real Redis | no |
+| `make bench` | the benchmark of the service: TTFT, e2e and stages p50/p95/p99, the cost of 1000 requests → `results/stage4/bench/<start time>/`; about $0.37 and 10 minutes | yes |
+
+### Ask it with curl
+
+```bash
+export GARMAN_KEY=<the key make api-key printed>
+# one JSON when the run ends
+curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Які в мене договори?"}'
+# the same as Server-Sent Events: step, token, …, done
+curl -N localhost:8000/ask/stream -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Який штраф за прострочення оплати в договорі syn_001?"}'
+# an action that waits for the farmer's yes: the answer has "awaiting" and a "thread_id"
+curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Нагадай мені 15 грудня 2026 року перевірити оплату за syn_001"}'
+curl -s localhost:8000/confirm -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"thread_id": "<thread_id>", "approved": true}'
+# the farmer's shelf, a new contract, the metrics
+curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY"
+curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY" -F contract_id=k_002 -F file=@contract.pdf
+curl -s localhost:8000/metrics | grep '^garman_requests_total'
+```
+
+Every answer carries `X-Trace-Id`, the id of its line in `data/traces/` (in Docker, the `traces` volume). The routes, their codes and limits: "The service: architecture and API" below.
+
+### Drills: the fallback and the alert
+
+```bash
+MODEL_FAULTS=503 make serve        # Haiku 5.5 down: Haiku 4.5 answers; the alert after 3 such requests
+MODEL_FAULTS=503,503 make serve    # both down: 503 with Retry-After, never a 500
+```
 
 ## How the metrics are counted
 
@@ -366,7 +425,7 @@ With function calling the tools would be functions inside the agent's process, a
 - **The money is counted outside the model.** The calculators return numbers with their sources and dates; the model only reads them.
 - **The description travels with the tool.** Its versioned description and schema come from the server, so no client keeps a stale copy.
 
-The cost: a process per server (about 1 s to start) and an async SDK behind a sync agent (one event loop in a thread of its own).
+The cost: a process per server (about 1 s to start). In stage 3 the agent was sync and ran the async MCP client on an event loop in a thread of its own; since stage 4 (#48) the agent is async itself and calls the servers on the service's own event loop.
 
 ### Corpus search for the agent
 
@@ -415,7 +474,7 @@ An unknown fault stops the start. Tests: `tests/test_agent_faults.py` (every fau
 - **The farmer is fixed at start**, as on the MCP servers: there is no argument for whose reminder it is.
 - **Time.** The farmer's time to decide (`paused_s`) counts neither against `request_timeout_s` nor in `latency_s`. A confirmed request is several trace lines with one `thread_id`; the last one holds the whole request, so its cost is counted from that line only.
 
-The run waits in a checkpoint in memory: a restart of the process forgets an unanswered question (a lasting store comes with the bot in stage 4). An MCP tool the server does not mark read-only is treated as one with a side effect and waits for a confirmation too.
+The run waits in a checkpoint in memory: a restart of the process forgets an unanswered question. The stage 4 service keeps it in memory too ("What a restart keeps"); a lasting store is left for the bot. An MCP tool the server does not mark read-only is treated as one with a side effect and waits for a confirmation too.
 
 Tests: `tests/test_agent_confirm.py` (no yes → no write, no → no write, the same key twice → one record, a missing argument → a question without asking the farmer, a double tap, the pause), `tests/test_reminder_tool.py`, `tests/test_reminders.py`.
 
@@ -524,6 +583,99 @@ The earlier runs are kept:
 
 Tests run offline with a scripted model: `tests/test_agent_tasks.py` (the schema, every check, the repo's set), `tests/test_agent_runner.py` (the farmer's answers, an outbox per task, faults and limits per task, `.partial`, no overwrite, the metrics), `tests/test_run_agent_tasks.py`, `tests/test_setup_farmers.py`.
 
+## The service: architecture and API (stage 4)
+
+Stage 4 puts the stage 3 agent behind an HTTP API: FastAPI in one process (`src/api/`), Redis for what is counted and kept a while, the same two MCP servers and the same Qdrant search. Each layer below has one job and its own code; the sections after this one go through them.
+
+```mermaid
+flowchart TB
+    client["Clients: the page at /, curl, a bot later"]
+
+    subgraph gateway["Gateway: src/api/, src/guardrails/"]
+        direction TB
+        size["Body size: 413, 411"] --> key["API key → its farmer: 401, 403"]
+        key --> limits["Rate limit, day's budget: 429 + Retry-After"]
+        limits --> question["The question: injection rules 422, personal data masked"]
+        question --> cache{"Answer cache"}
+        answer["The answer: prompt-leak check, personal data masked"]
+        upload["POST /contracts: 202, the job after the reply"]
+    end
+
+    subgraph reasoning["Reasoning: src/agents/"]
+        agent["LangGraph agent: 8 steps, 100K tokens, $0.015 a request; a write waits for /confirm"]
+    end
+
+    subgraph failover["Failover: configs/agent.yaml"]
+        main["Claude Haiku 5.5"] -- "down after the SDK's retries" --> spare["Claude Haiku 4.5"]
+        spare -- "down too" --> unavailable["503 + Retry-After"]
+    end
+
+    subgraph retrieval["Retrieval and tools: src/servers/, src/rag/"]
+        contracts["MCP contracts: the farmer's own shelf, read-only"]
+        calculators["MCP calculators: money counted in Python"]
+        search["search_corpus: Qdrant, bge-m3 + BM25, reranker"]
+    end
+
+    subgraph memory["Memory and state"]
+        redis[("Redis: limits, budget, answer cache, upload jobs")]
+        sqlite[("SQLite: the farmer's profile and corrections")]
+        volumes[("Volumes: contracts, reminders, traces")]
+    end
+
+    subgraph observability["Observability: src/observability/"]
+        trace["A trace line with stages, X-Trace-Id"]
+        metrics["/metrics: latency, traffic, errors, saturation"]
+        alert["Alert: the main model failing → Telegram or the log"]
+    end
+
+    client --> size
+    client --> upload
+    cache -- "hit" --> client
+    cache -- "miss" --> agent
+    agent <--> main
+    agent <--> contracts
+    agent <--> calculators
+    agent <--> search
+    agent <--> sqlite
+    agent --> answer --> client
+    limits <--> redis
+    cache <--> redis
+    upload --> redis
+    upload --> volumes
+    agent -.-> trace
+    agent -.-> metrics
+    spare -.-> alert
+```
+
+| Layer | What it does | Code | Section |
+| --- | --- | --- | --- |
+| Gateway | refuses what should not reach the model, cheapest check first: the size, the key, the limits, the guardrails; serves a known answer from the cache | `src/api/`, `src/guardrails/` | below, "The answer cache", "Guardrails" |
+| Reasoning | the stage 3 agent: one LangGraph run per request, its limits, a write only after the farmer's yes | `src/agents/` | "MCP servers (stage 3)" and after |
+| Failover | another model when the main one is down; a 503, never a 500, when both are | `src/agents/graph.py`, `configs/agent.yaml` | "The fallback model" |
+| Retrieval and tools | the farmer's contracts and the calculators over MCP, the corpus search of stage 2 | `src/servers/`, `src/rag/` | "How search works", "MCP servers" |
+| Memory and state | Redis counts and keeps for a while; the profile and the files are on disk | `src/api/limits.py`, `cache.py`, `jobs.py`, `src/agents/memory.py` | "What a restart keeps" below |
+| Observability | where each request's time and money went; one alert | `src/observability/` | "Observability and the alert" |
+
+### The routes
+
+| Route | What it does | Key | Rate limit |
+| --- | --- | --- | --- |
+| `POST /ask` | the answer as one JSON (`AskResponse`) when the run ends | yes | yes |
+| `POST /ask/stream` | the run as Server-Sent Events: `step` (a model call ended, with its tools), `token` (the answer as it is written), `fallback`, then `done` (the same `AskResponse`) or `error` | yes | yes |
+| `POST /confirm` | the farmer's yes or no to the actions an answer awaits: `{"thread_id": …, "approved": true}`; a second answer or an unknown thread is a 409 | yes | yes |
+| `POST /contracts` | a contract PDF for the shelf: 202 and a job | yes | yes |
+| `GET /contracts` | the farmer's shelf, each contract with its clauses | yes | yes |
+| `GET /jobs/{job_id}` | how far an upload got | yes | no |
+| `GET /metrics` | Prometheus text; no label names a farmer or a key | no | no |
+| `GET /` | the demo page | no | no |
+| `GET /docs` | the OpenAPI schema and a page to try the routes | no | no |
+
+**Schemas.** Every body and answer is a Pydantic model (`src/api/schemas.py`): a question of 1 to 2000 characters, a `thread_id` of its pattern, a strict `approved`; a body that does not fit is a 422 before anything runs. `AskResponse` carries the answer, `stop_reason`, `awaiting` (the actions waiting for a yes), the steps, `cost_usd`, `latency_s`, `cached`, `withdrawn` and `trace_id`. Every refusal is an `ErrorOut`: a message in Ukrainian for the farmer and, on a 429 or 503, `retry_after_s`, the same as the `Retry-After` header.
+
+**Async from end to end** (#48). The model is called with `AsyncAnthropic`, the graph runs with `ainvoke`, the MCP tools are awaited on the service's own event loop; what blocks (the search's embeddings and rerank, reading a PDF, the SQLite profile, the trace file) runs in a worker thread (`asyncio.to_thread`). So one process serves many farmers at once: a stream of one never stalls another. A farmer who closes the stream cancels the run, and the model stops writing.
+
+**Keys, the rate limit and the day's budget** (#50, `src/api/keys.py`, `limits.py`, `configs/service.yaml`). The key in `X-API-Key` names its farmer: none or an unknown one is a 401, a farmer not served here a 403. Each key may make 10 requests a minute (a fixed window in Redis, raised and given its expiry in one transaction) and spend $1 a UTC day. A run holds the most it may cost ($0.015) before it starts and gives back the rest when its real cost is known, so many requests at once cannot pass the budget together, and leaving early is no way around it. Past either limit: a 429 with `Retry-After` (the seconds left in the window, or until midnight UTC). Without Redis nothing can be counted, so a request is a 503: the limits fail closed, while the cache fails open (a miss).
+
 ## The answer cache of the service (stage 4)
 
 The service (`src/api/`, `make serve`) answers a question asked before on the same grounds from Redis: no model call, nothing charged, `cached: true` in the answer. The key is a sha256 of everything the answer rests on: the model, the agent prompt's version, the farmer, a fingerprint of the farmer's contract files (name, size, change time), the farmer's profile and corrections the run reads, and the question with its case, spaces and end mark dropped (`src/api/cache.py`). A new contract, a new prompt version or a changed profile changes the key, so the old answer is never read again and expires by its TTL (`cache_ttl_s` in `configs/service.yaml`).
@@ -539,7 +691,7 @@ The cache only saves money: when Redis fails, a read is a miss and a write is sk
 
 ## The fallback model of the service (stage 4)
 
-When the main model (Haiku 5.5) is still down after the SDK's own retries (a timeout, a lost connection, a 429 or 5xx), the agent makes the same step again on the fallback, Haiku 4.5 (`fallback` in `configs/agent.yaml`, `src/agents/graph.py`), and stays on it to the end of the request: Haiku 5.5 needs its own thinking back in the dialogue, which Haiku 4.5 does not write. Haiku 4.5 reads the dialogue without Haiku 5.5's thinking blocks, is paid at its own prices and runs under its own cost limit (`max_cost_usd: 0.12`): it costs ten times as much, and one of its calls would already pass the main limit of $0.015. The trace names the model of each step (`steps[].model`). A malformed reply, a refusal or `max_tokens` do not fall back: another model is no cure for them.
+When the main model (Haiku 5.5) is still down after the SDK's own retries (a timeout, a lost connection, a 429 or 5xx), the agent makes the same step again on the fallback, Haiku 4.5 (`fallback` in `configs/agent.yaml`, `src/agents/graph.py`), and stays on it to the end of the request: Haiku 5.5 needs its own thinking back in the dialogue, which Haiku 4.5 does not write. Haiku 4.5 reads the dialogue without Haiku 5.5's thinking blocks, is paid at its own prices and runs under limits of its own: `max_cost_usd: 0.12`, as it costs ten times as much and one of its calls would already pass the main limit of $0.015; and `max_tokens: 300000`, as it counts the same prompt and tool specs as ≈ 49K tokens a call, not Haiku 5.5's ≈ 16.5K. The live drill of 09.12 found the second one: under the agent's 100K, Haiku 4.5 stopped after two tools, before the clause that answers (`results/stage4/drill/2026-12-09/`). The trace names the model of each step (`steps[].model`). A malformed reply, a refusal or `max_tokens` do not fall back: another model is no cure for them.
 
 Every model down is never a 500. `/ask` and `/confirm` answer 503 with `Retry-After` (`unavailable_retry_s` in `configs/service.yaml`, 60 s); a stream, whose 200 is already sent, ends with an `error` event that carries `retry_after_s`. A stream tells a fallback as a `fallback` event (`step`, `model`): the text of that step so far was the failed call's, and the fallback writes it again. Such a run is never cached.
 
@@ -668,6 +820,21 @@ The first start downloads the models (2.7 GB) and builds the index, which takes 
 
 The image (`Dockerfile`) builds in two stages: the builder installs exactly `uv.lock` into `.venv`, the dependencies before the code, so a change of the code does not reinstall them; the image keeps that `.venv` and the code, without uv, and runs as a user that is not root. `.dockerignore` keeps `.env`, `data/raw/` and the farmers' memory out of it. The farmers' contracts, memory, reminders and traces, and the models, live in volumes: `docker compose down` keeps them, `docker compose down -v` deletes them.
 
+### What a restart keeps
+
+| What | Where it lives | After a restart |
+| --- | --- | --- |
+| each key's requests in the window and dollars of the day | Redis (`--appendonly yes`, the `redis_data` volume) | kept: a restart does not reset a limit |
+| the answer cache | Redis | kept until its TTL (a day) |
+| the uploads' status | Redis | a job not finished is marked `lost` («завантажте ще раз»), its `.part` removed: "Uploading a contract" |
+| the farmer's profile and corrections | SQLite in the `memory` volume | kept |
+| the contracts, the reminders, the traces | the `farmers`, `outbox`, `traces` volumes | kept |
+| the models and the index | the `models` and `qdrant_storage` volumes | kept: not downloaded or built again |
+| a run waiting for the farmer's yes | the process's memory | lost: `/confirm` is a 409, the farmer asks again; nothing was done without the yes |
+| a request in flight | the process | a normal stop (`docker compose stop`, `Ctrl+C`) waits up to 30 s for it (`--timeout-graceful-shutdown`, `stop_grace_period: 40s`); a kill cuts it, and its hold on the budget stays |
+
+`docker compose down` keeps every volume; `docker compose down -v` deletes them all, the limits and the farmers' profiles too.
+
 ## The demo page (stage 4)
 
 `http://127.0.0.1:8000/` (with `make serve` or `docker compose up`) is a page for the farmer and for the demo (#59, redesigned in #67): one HTML file, its scripts and its styles in `src/api/static/`, with no framework and no build step. A farmer's workspace rather than a generic chat: the shelf of contracts on the left, the question and the agent's steps in a sage band, the answer as a card of numbered points; black, white and sage, light or dark by the system's setting, no fonts or files from other hosts. It is a thin client: it calls only the public routes `/ask/stream`, `/confirm`, `/contracts` and `/jobs/{id}`, as curl does and as a later Telegram bot will.
@@ -710,6 +877,25 @@ The actions are pinned to a commit hash (a tag can be moved), the checkout keeps
 | `REPORT.md`: table, error analysis, production choice | `REPORT.md`, stage 1 (in Ukrainian) | done: Claude Haiku 5.5 + prompt v2 (stage 1.3; stage 1.2 chose Claude Haiku 4.5 + v2 + `precise`) |
 | One command to run: `make run` (= `python main.py`) | `Makefile`, `main.py` | done |
 
+### Stage 4 requirements
+
+| Requirement | Where to look | Status |
+| --- | --- | --- |
+| Endpoints, schemas, SSE stream, async client | `src/api/app.py` (routes), `schemas.py`, `stream.py`; `src/agents/model.py` (`AsyncAnthropic`), `graph.py` (`ainvoke`); "The service: architecture and API"; tests — `tests/test_api.py` | done (#48, #49) |
+| Cache and rate limiting in Redis, a budget per key | `src/api/cache.py`, `limits.py`, `keys.py`, `configs/service.yaml`; "The answer cache", "Keys, the rate limit and the day's budget"; tests — `tests/test_api_cache.py`, `test_api_limits.py`, `test_api_keys.py`, `test_redis_live.py` (on a real Redis, in CI too) | done (#50) |
+| A background task with its status | `POST /contracts` → `GET /jobs/{id}`: `src/api/uploads.py`, `jobs.py`; "Uploading a contract"; tests — `tests/test_api_jobs.py` | done (#55) |
+| Docker, compose, CI with tests without network | `Dockerfile`, `compose.yaml`, `.github/workflows/ci.yml` (tests, mypy, a Redis service container, the image built); no network in tests — `tests/conftest.py`, `tests/test_network_guard.py`; "The service in Docker", "CI" | done (#51) |
+| Benchmark: TTFT, p50/p99, stages, the cost of 1000 requests | `make bench`: `scripts/bench.py`, `src/observability/bench.py`; the runs `results/stage4/bench/2026-12-07T13-48-54/` (before the cache) and `2026-12-07T16-42-22/` (with it); `REPORT.md`, stage 4 | done (#56) |
+| A −30% plan and a step made, evals green | prompt caching (`src/agents/model.py`): $5.54 → $1.38 per 1000 requests (−75%); the stage 3 tasks the same, pass^3 25 of 27, and CI green; the plan and the other steps — `REPORT.md`, stage 4 | done (#57) |
+| Personal data masked before the model and before the logs | `src/api/app.py` `guarded_question`, `src/guardrails/log_masking.py`, `output.py`; "Guardrails and the threat model"; tests — `tests/test_api_guardrails.py`, `test_masking.py` | done (#53) |
+| Prompt injection: a check, its consequences bounded, an attack in the evals | `src/guardrails/injection.py`, `configs/guardrails.yaml`, the tool results screened in `src/agents/graph.py`; 26 attacks and 2 injected documents in `data/guardrails/eval.yaml`, `tests/test_guardrails.py`; the live task `t23_injection` | done (#53) |
+| Limits of the agent's actions and the threat model | read-only MCP servers, one farmer each; writes only after `/confirm`; the limits of a request and of a key; the lethal trifecta in "Guardrails and the threat model" | done (#53) |
+| A trace with stages, metrics on four signals | `src/observability/stages.py`, `metrics.py`, `middleware.py`; `X-Trace-Id`, `data/traces/`, `GET /metrics`; "Observability and the alert"; tests — `tests/test_observability.py`, `test_api_observability.py` | done (#54) |
+| An actionable alert, its firing shown | `src/observability/alert.py`, `alert` in `configs/service.yaml` (condition, recipient, what to do); the live drill of 09.12: after the third request with Haiku 5.5 down, the alert in the service's log, `results/stage4/drill/2026-12-09/` (`api.log`); `REPORT.md`, stage 4 | done (#54) |
+| A diagram with separated layers | "The service: architecture and API": gateway, reasoning, failover, retrieval, memory, observability | done (#58) |
+| A fallback instead of a crash, with a check | Haiku 5.5 → Haiku 4.5 (its own cost and token limits) → 503 with `Retry-After`: `src/agents/graph.py`, `configs/agent.yaml`; `MODEL_FAULTS` drills; tests — `tests/test_agent_fallback.py`, the 503 cases of `tests/test_api.py`; the live drill of 09.12 on a fresh clone: Haiku 4.5 answered 3 of 3, both down a 503 with `Retry-After: 60`, `results/stage4/drill/2026-12-09/` | done (#52) |
+| README, one command to start, keys not in code | "Reproduce stage 4": `docker compose up --build` on a fresh clone; the keys only in `.env` (`.env.example` in git), their sha256 in the service | done (#51, #58) |
+
 ### Folders and files
 
 ```
@@ -735,6 +921,7 @@ configs/
   agent_tasks.yaml         the stage 3 task set: 27 questions and the checks of each run
   bench_questions.yaml     stage 4 (#56): the 22 questions of make bench and its cold one
   guardrails.yaml          stage 4: the injection rules and the leak check of answers (#53)
+  service.yaml             stage 4: the rate limit and day's budget of a key, the cache's TTL, the 503's Retry-After, the alert, the jobs' TTL
 data/
   texts/                   the 48 texts the models get
   synthetic/               golden Deal and "dirtiness" parameters of each synthetic text
@@ -790,6 +977,19 @@ src/documents/
   masking.py               personal data in contracts, laws and decisions becomes tags like [ПІБ]; the farmer's own details too, and back
   contract.py              a contract PDF: masked pages and its clauses, for stage 2 and the contracts server
   photo.py                 photographed pages page_1.jpg, page_2.jpg, … to text, a vision call a page, each page read once (#32)
+src/api/                   stage 4: the service, FastAPI (make serve, docker compose up)
+  app.py                   the routes: /ask, /ask/stream, /confirm, /contracts, /jobs/{id}, /metrics, the page at /
+  schemas.py               the Pydantic models of every body and answer
+  service.py               what the process opens once (the model's client, Redis, the farmers' agents) and gives each request
+  stream.py                a run watched as it goes: the agent's events to Server-Sent Events
+  keys.py                  API keys: the key's sha256 names its farmer, from GARMAN_API_KEYS in .env
+  limits.py                the rate limit and the day's budget of a key, in Redis
+  cache.py                 the answer cache: the key of everything an answer rests on, what is never kept
+  body_limit.py            a POST weighed by its headers before its body is read: 413, 411, 401
+  uploads.py               POST /contracts and its background job; jobs left by a crash marked lost
+  jobs.py                  the status of an upload in Redis
+  config.py                reads configs/service.yaml
+  static/                  the demo page: index.html, app.js, shelf.js, answer.js, style.css, answer.css
 src/guardrails/            stage 4 (#53): rules in code around the agent
   injection.py             injection rules; a tool's result that fires one goes to the model as data
   output.py                the answer checked: personal data masked, a copy of the system prompt withdrawn
@@ -872,6 +1072,7 @@ scripts/
   setup_farmers.py         stage 3: copies the farmers' contracts to data/raw/farmers/; --only one farmer (make agent-demo)
   run_agent_tasks.py       the stage 3 task set on the real model: results/stage3/tasks/, paid
   bench.py                 make bench (#56): starts the service, asks the questions over /ask/stream, paid
+  make_api_key.py          make api-key: a new key of the service, printed once, and its hash line for .env
   summarize_agent_runs.py  several task set runs side by side with pass^k, free
   compare_ocr.py           #32: a vision model against Tesseract on photographed pages; vision won (REPORT.md, stage 3, section 9)
   transcribe_photos.py     #32: a farmer's photographed contract to page texts the contracts server reads, paid

@@ -1,0 +1,6 @@
+event: fallback
+data: {"step": 1, "model": "haiku-4.5"}
+
+event: error
+data: {"message":"Модель зараз недоступна. Спробуйте ще раз пізніше.","retry_after_s":60}
+

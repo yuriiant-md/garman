@@ -3,7 +3,8 @@
 The service logs failures, not questions, but a failure's text may quote what failed: a model's
 error, a tool's exception with its arguments. While masked_logs() holds, each record is masked as
 it is made (logging.setLogRecordFactory), whatever logger and handler it goes to, uvicorn's too:
-the message with its arguments, and the traceback of an exception. Tags as in the contracts
+the message with its arguments (for uvicorn's access log, each argument on its own, as its
+formatter reads them), and the traceback of an exception. Tags as in the contracts
 (masking.mask_pii): [ТЕЛЕФОН], [IBAN], [EMAIL], [РНОКПП], [ПІБ] …
 
 A log call must never raise or stall where it is made: a record is cut to MAX_LOG_CHARS before
@@ -25,6 +26,13 @@ MAX_LOG_CHARS = 4000  # of a message; a traceback keeps its last MAX_LOG_CHARS
 CUT = "…"
 NOT_MASKED = "[log record not masked: {error}]"
 MASKING = "_garman_masking"  # the mark of our factory, so a nested call sees it
+# Loggers whose formatter unpacks record.args itself: uvicorn's AccessFormatter reads five values
+# (client, method, path, HTTP version, status). Their text arguments are masked one by one and the
+# tuple stays; the message is uvicorn's own format, with no data in it (#68). uvicorn passes them
+# as str and int. Any other record of these loggers (another number of args, an f-string) is
+# masked whole, as every other record.
+ARGS_READ_BY_FORMATTER = frozenset({"uvicorn.access"})
+ACCESS_ARGS = 5
 
 
 def masked_text(text: str) -> str:
@@ -53,7 +61,14 @@ def masked_logs(mask: Callable[[str], str] = masked_text) -> Iterator[None]:
 
 def _masked(record: logging.LogRecord, mask: Callable[[str], str]) -> logging.LogRecord:
     # a LogRecord is made to be filled in place: the handlers read only these fields
-    record.msg, record.args = _safe(lambda: mask(_head(record.getMessage()))), None
+    if (
+        record.name in ARGS_READ_BY_FORMATTER
+        and isinstance(record.args, tuple)
+        and len(record.args) == ACCESS_ARGS
+    ):
+        record.args = tuple(_masked_arg(arg, mask) for arg in record.args)
+    else:
+        record.msg, record.args = _safe(lambda: mask(_head(record.getMessage()))), None
     exc_info = record.exc_info
     if exc_info and exc_info[0] is not None:
         # a formatter uses exc_text when set, so the masked one is what is written
@@ -63,6 +78,11 @@ def _masked(record: logging.LogRecord, mask: Callable[[str], str]) -> logging.Lo
     if record.stack_info:
         record.stack_info = _safe(lambda: mask(_tail(record.stack_info or "")))
     return record
+
+
+def _masked_arg(arg: object, mask: Callable[[str], str]) -> object:
+    """A text argument masked on its own; a number (the status code) stays a number."""
+    return _safe(lambda: mask(_head(arg))) if isinstance(arg, str) else arg
 
 
 def _safe(masked: Callable[[], str]) -> str:

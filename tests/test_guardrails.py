@@ -1,6 +1,7 @@
 """The guardrails (#53): injection rules on the eval set and on every real text of the repo, the
 answer's check, logs masked. Offline: rules and regular expressions only."""
 
+import io
 import json
 import logging
 import time
@@ -321,3 +322,47 @@ def test_records_are_left_as_they_are_once_masked_logs_ends(
     with caplog.at_level(logging.INFO, logger="test_guardrails"):
         logger.warning("phone %s", PHONE)
     assert PHONE in caplog.text
+
+
+ACCESS_FORMAT = '%(client_addr)s - "%(request_line)s" %(status_code)s'
+
+
+def access_line(path: str, status: int) -> str:
+    """One access line of uvicorn, written as uvicorn writes it, through its own formatter (#68)."""
+    from uvicorn.logging import AccessFormatter
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter(ACCESS_FORMAT, use_colors=False))
+    logger = logging.getLogger("uvicorn.access")
+    logger.addHandler(handler)
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        with masked_logs():
+            logger.info('%s - "%s %s HTTP/%s" %d', "172.18.0.1:54321", "GET", path, "1.1", status)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+    return stream.getvalue()
+
+
+def test_uvicorns_access_line_is_written_while_masked_logs_holds() -> None:
+    line = access_line("/openapi.json", 200)
+    assert line == '172.18.0.1:54321 - "GET /openapi.json HTTP/1.1" 200 OK\n'
+
+
+def test_personal_data_in_an_access_line_is_masked() -> None:
+    line = access_line(f"/jobs/abc?phone={PHONE}", 404)
+    assert PHONE not in line
+    assert '"GET /jobs/abc?phone=[ТЕЛЕФОН] HTTP/1.1" 404 Not Found' in line
+
+
+def test_another_record_of_the_access_logger_is_masked_whole(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    logger = logging.getLogger("uvicorn.access")
+    with masked_logs(), caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        logger.info(f"not uvicorn's format: phone {PHONE}")  # an f-string: no args to unpack
+    assert PHONE not in caplog.text
+    assert "[ТЕЛЕФОН]" in caplog.text

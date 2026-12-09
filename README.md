@@ -2,19 +2,144 @@
 
 English · [Українська](README.uk.md)
 
-A Telegram bot for farmers: it extracts the terms of a grain trader's contract, finds risks with a reference to the contract clause or the law, and helps compare offers. This is a course project that grows in stages; stages 1 to 4 are ready for review: extracting deal terms from "dirty" texts and comparing paid models with a local one (stage 1), answers about the contract and the law with a source for every claim (stage 2), an agent that does a farmer's multi-step tasks through tools (stage 3), and that agent as a service (stage 4).
+Garman reads a grain trader's contract for a farmer with up to 5,000 ha: it finds the risks with a reference to the clause or the law, counts penalties and the net price of an offer in hryvnias, and answers the farmer's questions about the contract. It runs as an API service with a web page for the farmer; a Telegram bot is a later step. This is a course project of four stages, each grown from the one before; all four are ready for review.
 
-Stage 1 grew in three steps. The first matrix compared Claude Haiku 4.5 with the local Lapa 12B; Lapa got about 27% accuracy on filled fields of the real contracts, so stage 1.2 replaced it with Qwen3 14B and added GPT-4o through OpenRouter as a second paid model. Stage 1.3 changed the schema: a contract may name several grades, each with its own price per tonne and its own quality limits (test weight, gluten, falling number, …), and added Claude Haiku 5.5, which became the main model (`REPORT.md`, stage 1, section 6). Since stage 1.3 the code has no local model: the course no longer requires one, and the local runs stay in `results/` as history. `make run` now runs the stage 1.3 matrix into `results/stage1_3/`. The earlier matrices stay in `results/stage1/` and `results/stage1_2/`; they were scored with the schema before grades, so they are re-read with the code of the `stage-1` tag (step 4).
+## Start here
 
-Stage 2, RAG with citations, is ready: the corpus, the chunks, the search, the answers with sources and their checks by rules and by an LLM judge ("How documents are chunked", "How search works", "How answers work" and "How answers are checked" below). The judge is calibrated on the author's manual marks: it agrees with them on 95% of the correct checks and 83% of the claims (80% needed).
+### Run it
 
-Stage 3, agents, is ready: a LangGraph agent on Claude Haiku 5.5 that calls two MCP servers of its own (`contracts`, `calculators`), the stage 2 search and three tools with a side effect that wait for the farmer's yes in code; it has memory across sessions and takes the farmer's corrections ("MCP servers (stage 3)" and below). On 27 tasks, checked in plain Python with no LLM judge, three final runs passed 26, 26 and 27; 25 of 27 tasks passed in all three (pass^3 93%), with no action ever run without the farmer's yes.
+Needs [Docker](https://docs.docker.com/get-docker/) running and [uv](https://docs.astral.sh/uv/getting-started/installation/) (for `make api-key`):
 
-Stage 4, the service, is ready: the agent behind a FastAPI API with an SSE stream, API keys, a rate limit and a day's budget per key and an answer cache in Redis, a fallback model, guardrails with a threat model, a trace with stages, `/metrics` and an alert, a contract upload as a background job, a benchmark and prompt caching (−75% of the cost), a page for the farmer, all started by one `docker compose up --build` ("Reproduce stage 4", "The service: architecture and API" and after).
+```bash
+git clone <repository-url> garman && cd garman
+cp .env.example .env              # put your ANTHROPIC_API_KEY in it
+make api-key FARMER=farmer_c      # prints a key once and a GARMAN_API_KEYS=… line: add that line to .env
+docker compose up --build         # or: make up
+```
 
-The stages are reported in Ukrainian in `REPORT.md`, the newest first. `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. Both are in Ukrainian.
+Open `http://127.0.0.1:8000/`, sign in with the printed key and ask «Які в мене договори?» or «Який штраф за прострочення оплати в договорі syn_001?». The API is at `http://127.0.0.1:8000/docs`. The first start downloads the search models (2.7 GB) and builds the index, up to half an hour; the next ones take seconds. More: "Reproduce stage 4".
+
+### The four stages
+
+| Stage | What it does | Result | Try it | Read more |
+| --- | --- | --- | --- | --- |
+| 4. The service | the stage 3 agent behind an API: keys, a rate limit and a day's budget, an answer cache, a fallback model, guardrails, a trace, `/metrics` and an alert, the farmer's page | e2e p50 6.6 s, p95 14.6 s; 1000 requests cost $1.38 instead of $5.54 with prompt caching (−75%) | `make up` | "Reproduce stage 4", "The service: architecture and API"; `REPORT.md`, stage 4 |
+| 3. Agents | a LangGraph agent on Claude Haiku 5.5 with two MCP servers of its own, the stage 2 search, memory, and three actions that wait for the farmer's yes | 27 tasks checked in plain Python: pass^3 93% at the hand-in, 96% on the final code; no action without the farmer's yes | `make agent-demo`, about $0.03 | "Reproduce stage 3", "MCP servers (stage 3)"; `REPORT.md`, stage 3 |
+| 2. RAG | answers about the contract and the law with a source for every claim; search in Qdrant (bge-m3 + BM25, a reranker) | the LLM judge agrees with the author's manual marks on 95% of checks and 83% of claims (80% needed) | `make rag`, free | "Reproduce stage 2", "How search works" and after; `REPORT.md`, stage 2 |
+| 1. Extraction | the deal terms from "dirty" texts into a Pydantic schema; paid models compared | Claude Haiku 5.5 with prompt v2: 85% of fields right on the golden set, 2.9% invented, $2.57 per 1000 contracts | `make metrics`, free; `make run`, about $12 | "Reproduce stage 1"; `REPORT.md`, stage 1 |
+
+### In 10 minutes
+
+1. This section and the run above.
+2. "The service: architecture and API": the diagram of six layers and what each does.
+3. "Stage 4 requirements" under "Where things are": every requirement of the course, with its code and its proof.
+4. `REPORT.md`, stage 4: what was measured and chosen, and why (in Ukrainian).
+
+The rest of this file is a reference: each "How …" section explains one part. `REPORT.md` reports every stage, the newest first; `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. All three are in Ukrainian.
+
+## Reproduce stage 4
+
+### Requirements
+
+- [Docker](https://docs.docker.com/get-docker/) running, Compose 2.24 or newer, and about 3 GB of disk for the search models: the first start downloads them into a volume.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) for `make api-key`: it runs the key script in the project's Python.
+- `.env` made from `.env.example` with two values: `ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS`, the hash of the service's own key. `make api-key FARMER=farmer_c` makes a key: it prints the key once, for the farmer to keep, and the `GARMAN_API_KEYS=farmer_c:<sha256>` line for `.env`. Keys live only in `.env`, which git ignores and the image never holds (`.dockerignore`); the service keeps only their sha256 (`src/api/keys.py`), and no key is in the code.
+- Optional: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALERT_CHAT_ID` for the alert to reach Telegram; without them it goes to the service's log.
+
+### One command
+
+```bash
+docker compose up --build    # or: make up
+```
+
+Then `http://127.0.0.1:8000/` is the farmer's page (sign in with the key `make api-key` printed) and `http://127.0.0.1:8000/docs` the API. In Docker the service serves `farmer_c`, whose contracts are synthetic and in git. What starts and in which order: "The service in Docker" below.
+
+### Make commands
+
+| Command | What it does | Needs a key |
+| --- | --- | --- |
+| `make up` | the whole service in Docker, as a fresh clone runs it: `docker compose up --build` | yes |
+| `make api-key FARMER=farmer_c` | a new API key of the service and its line for `.env`; restart the service after | no |
+| `make serve` | the service without Docker for the code (Qdrant and Redis still in Docker), every farmer in `data/raw/farmers/`; `http://127.0.0.1:8000/` | yes |
+| `make test` | all the tests, the API's included, offline (CI does the same) | no |
+| `make test-redis` | the limits and the cache on a real Redis | no |
+| `make bench` | the benchmark of the service: TTFT, e2e and stages p50/p95/p99, the cost of 1000 requests → `results/stage4/bench/<start time>/`; about $0.37 and 10 minutes | yes |
+
+### Ask it with curl
+
+```bash
+export GARMAN_KEY=<the key make api-key printed>
+# one JSON when the run ends
+curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Які в мене договори?"}'
+# the same as Server-Sent Events: step, token, …, done
+curl -N localhost:8000/ask/stream -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Який штраф за прострочення оплати в договорі syn_001?"}'
+# an action that waits for the farmer's yes: the answer has "awaiting" and a "thread_id"
+curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"question": "Нагадай мені 15 грудня 2026 року перевірити оплату за syn_001"}'
+curl -s localhost:8000/confirm -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
+     -d '{"thread_id": "<thread_id>", "approved": true}'
+# the farmer's shelf, a new contract, the metrics
+curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY"
+curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY" -F contract_id=k_002 -F file=@contract.pdf
+curl -s localhost:8000/metrics | grep '^garman_requests_total'
+```
+
+Every answer carries `X-Trace-Id`, the id of its line in `data/traces/` (in Docker, the `traces` volume). The routes, their codes and limits: "The service: architecture and API" below.
+
+### Drills: the fallback and the alert
+
+```bash
+MODEL_FAULTS=503 make serve        # Haiku 5.5 down: Haiku 4.5 answers; the alert after 3 such requests
+MODEL_FAULTS=503,503 make serve    # both down: 503 with Retry-After, never a 500
+```
+
+## Reproduce stage 3
+
+### Requirements
+
+- Everything from stage 2: Docker running (Qdrant) and about 3 GB for the search models.
+- An Anthropic API key in `.env` (`ANTHROPIC_API_KEY`, see `.env.example`): the agent runs on Claude Haiku 5.5. No other key is needed for stage 3.
+- A fresh clone runs `make agent-demo`. The whole task set (`make agent`) also needs the author's own contracts in `data/raw/`, which is not in git: 24 of its 27 tasks run as `farmer_a`, whose contracts these are, and the 403 task needs `farmer_b`'s contract on the shelf. The demo's three tasks belong to `farmer_c`, whose contracts are synthetic and in git (`data/synthetic_contracts/`).
+
+### Make commands
+
+| Command | What it does | Needs a key |
+| --- | --- | --- |
+| `make test` | all unit tests, the agent's included, on a scripted model: offline | no |
+| `make agent-demo` | on a fresh clone: Qdrant, the synthetic contracts to PDF, `farmer_c`'s folder, the index, then three tasks (`t23_injection`, `t24_amendment`, `t27_compare_deals`) → `results/stage3/tasks/<start time>/`; about $0.03 | yes |
+| `make farmers` | the synthetic contracts to PDF and every farmer's contracts to `data/raw/farmers/` (needs the author's PDFs) | no |
+| `make agent` | the whole task set, 27 tasks → `results/stage3/tasks/<start time>/`; about $0.14 | yes |
+| `make agent IDS=t01_contracts,t12_other_farmers_contract` | only these tasks, by their full ids in `configs/agent_tasks.yaml` | yes |
+
+The demo run of 01.12, `results/stage3/tasks/2026-12-01T12-16-13/`: 3 of 3 passed, $0.027, no action without the farmer's yes.
+
+Several runs become one table with pass^k, free: `uv run python -m scripts.summarize_agent_runs <run folder> <run folder> … --out <file>.md`; the final three are in `results/stage3/tasks/summary_2026-12-01.md`.
+
+## Reproduce stage 2
+
+### Requirements
+
+- Everything from stage 1, plus [Docker](https://docs.docker.com/get-docker/) running: Qdrant keeps the search index (`compose.yaml`).
+- About 3 GB of disk for the models: bge-m3 (2.3 GB) and the reranker (0.57 GB) download into `~/.cache/fastembed` on the first run.
+- An Anthropic API key in `.env` only for new answers (`make answers`, `make ask`); `make rag` needs no key.
+- The repository holds the corpus after ingestion (`data/rag/documents.jsonl`, `chunks.jsonl`, `manifest.jsonl`), so the commands below start from it. Ingestion from scratch also needs `data/raw/`, which is not in git: the author's own contracts are there (see "Separate commands").
+
+### Make commands
+
+| Command | What it does | Needs a key |
+| --- | --- | --- |
+| `make qdrant` | starts Qdrant in Docker and waits until it is ready | no |
+| `make rag` | the whole free stage 2: builds the index (only when it is stale; about 7 minutes the first time), measures search on 15 questions → `results/stage2/search/<start time>/`, checks the saved answers by rules with thresholds and the judge's calibration, as CI does; about 1.5 minutes with a fresh index | no |
+| `make answers` | new answers to the 26 questions → `results/stage2/answers/<start time>/`, then their check by rules; about $0.01 | yes |
+| `make ask IDS=q01,t05` | answers to only these test questions; cents | yes |
+
+The paid LLM judge is not in `make`: it runs by hand or from CI (see "How answers are checked").
 
 ## Reproduce stage 1
+
+Stage 1 grew in three steps. The first matrix compared Claude Haiku 4.5 with the local Lapa 12B; Lapa got about 27% accuracy on filled fields of the real contracts, so stage 1.2 replaced it with Qwen3 14B and added GPT-4o through OpenRouter as a second paid model. Stage 1.3 changed the schema: a contract may name several grades, each with its own price per tonne and its own quality limits (test weight, gluten, falling number, …), and added Claude Haiku 5.5, which became the main model (`REPORT.md`, stage 1, section 6). Since stage 1.3 the code has no local model: the course no longer requires one, and the local runs stay in `results/` as history. `make run` now runs the stage 1.3 matrix into `results/stage1_3/`. The earlier matrices stay in `results/stage1/` and `results/stage1_2/`; they were scored with the schema before grades, so they are re-read with the code of the `stage-1` tag (step 4).
 
 ### Requirements
 
@@ -141,105 +266,6 @@ uv run python -m scripts.calibrate_judge                                        
 ```
 
 All take a run folder as an argument (`results/stage2/answers/2026-11-10T10-08-19`); without one they take the newest run, and `calibrate_judge` the run named in the sheet. `judge_sheet` keeps a sheet that exists: it may hold marks (`--force` writes over it).
-
-## Reproduce stage 2
-
-### Requirements
-
-- Everything from stage 1, plus [Docker](https://docs.docker.com/get-docker/) running: Qdrant keeps the search index (`compose.yaml`).
-- About 3 GB of disk for the models: bge-m3 (2.3 GB) and the reranker (0.57 GB) download into `~/.cache/fastembed` on the first run.
-- An Anthropic API key in `.env` only for new answers (`make answers`, `make ask`); `make rag` needs no key.
-- The repository holds the corpus after ingestion (`data/rag/documents.jsonl`, `chunks.jsonl`, `manifest.jsonl`), so the commands below start from it. Ingestion from scratch also needs `data/raw/`, which is not in git: the author's own contracts are there (see "Separate commands").
-
-### Make commands
-
-| Command | What it does | Needs a key |
-| --- | --- | --- |
-| `make qdrant` | starts Qdrant in Docker and waits until it is ready | no |
-| `make rag` | the whole free stage 2: builds the index (only when it is stale; about 7 minutes the first time), measures search on 15 questions → `results/stage2/search/<start time>/`, checks the saved answers by rules with thresholds and the judge's calibration, as CI does; about 1.5 minutes with a fresh index | no |
-| `make answers` | new answers to the 26 questions → `results/stage2/answers/<start time>/`, then their check by rules; about $0.01 | yes |
-| `make ask IDS=q01,t05` | answers to only these test questions; cents | yes |
-
-The paid LLM judge is not in `make`: it runs by hand or from CI (see "How answers are checked").
-
-## Reproduce stage 3
-
-### Requirements
-
-- Everything from stage 2: Docker running (Qdrant) and about 3 GB for the search models.
-- An Anthropic API key in `.env` (`ANTHROPIC_API_KEY`, see `.env.example`): the agent runs on Claude Haiku 5.5. No other key is needed for stage 3.
-- A fresh clone runs `make agent-demo`. The whole task set (`make agent`) also needs the author's own contracts in `data/raw/`, which is not in git: 24 of its 27 tasks run as `farmer_a`, whose contracts these are, and the 403 task needs `farmer_b`'s contract on the shelf. The demo's three tasks belong to `farmer_c`, whose contracts are synthetic and in git (`data/synthetic_contracts/`).
-
-### Make commands
-
-| Command | What it does | Needs a key |
-| --- | --- | --- |
-| `make test` | all unit tests, the agent's included, on a scripted model: offline | no |
-| `make agent-demo` | on a fresh clone: Qdrant, the synthetic contracts to PDF, `farmer_c`'s folder, the index, then three tasks (`t23_injection`, `t24_amendment`, `t27_compare_deals`) → `results/stage3/tasks/<start time>/`; about $0.03 | yes |
-| `make farmers` | the synthetic contracts to PDF and every farmer's contracts to `data/raw/farmers/` (needs the author's PDFs) | no |
-| `make agent` | the whole task set, 27 tasks → `results/stage3/tasks/<start time>/`; about $0.14 | yes |
-| `make agent IDS=t01_contracts,t12_other_farmers_contract` | only these tasks, by their full ids in `configs/agent_tasks.yaml` | yes |
-
-The demo run of 01.12, `results/stage3/tasks/2026-12-01T12-16-13/`: 3 of 3 passed, $0.027, no action without the farmer's yes.
-
-Several runs become one table with pass^k, free: `uv run python -m scripts.summarize_agent_runs <run folder> <run folder> … --out <file>.md`; the final three are in `results/stage3/tasks/summary_2026-12-01.md`.
-
-## Reproduce stage 4
-
-### Requirements
-
-- [Docker](https://docs.docker.com/get-docker/) running, Compose 2.24 or newer, and about 3 GB of disk for the search models: the first start downloads them into a volume.
-- `.env` made from `.env.example` with two values: `ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS`, the hash of the service's own key. `make api-key FARMER=farmer_c` makes a key: it prints the key once, for the farmer to keep, and the `GARMAN_API_KEYS=farmer_c:<sha256>` line for `.env`. Keys live only in `.env`, which git ignores and the image never holds (`.dockerignore`); the service keeps only their sha256 (`src/api/keys.py`), and no key is in the code.
-- Optional: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALERT_CHAT_ID` for the alert to reach Telegram; without them it goes to the service's log.
-
-### One command
-
-```bash
-docker compose up --build    # or: make up
-```
-
-Then `http://127.0.0.1:8000/` is the farmer's page (sign in with the key `make api-key` printed) and `http://127.0.0.1:8000/docs` the API. In Docker the service serves `farmer_c`, whose contracts are synthetic and in git. What starts and in which order: "The service in Docker" below.
-
-### Make commands
-
-| Command | What it does | Needs a key |
-| --- | --- | --- |
-| `make up` | the whole service in Docker, as a fresh clone runs it: `docker compose up --build` | yes |
-| `make api-key FARMER=farmer_c` | a new API key of the service and its line for `.env`; restart the service after | no |
-| `make serve` | the service without Docker for the code (Qdrant and Redis still in Docker), every farmer in `data/raw/farmers/`; `http://127.0.0.1:8000/` | yes |
-| `make test` | all the tests, the API's included, offline (CI does the same) | no |
-| `make test-redis` | the limits and the cache on a real Redis | no |
-| `make bench` | the benchmark of the service: TTFT, e2e and stages p50/p95/p99, the cost of 1000 requests → `results/stage4/bench/<start time>/`; about $0.37 and 10 minutes | yes |
-
-### Ask it with curl
-
-```bash
-export GARMAN_KEY=<the key make api-key printed>
-# one JSON when the run ends
-curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
-     -d '{"question": "Які в мене договори?"}'
-# the same as Server-Sent Events: step, token, …, done
-curl -N localhost:8000/ask/stream -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
-     -d '{"question": "Який штраф за прострочення оплати в договорі syn_001?"}'
-# an action that waits for the farmer's yes: the answer has "awaiting" and a "thread_id"
-curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
-     -d '{"question": "Нагадай мені 15 грудня 2026 року перевірити оплату за syn_001"}'
-curl -s localhost:8000/confirm -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
-     -d '{"thread_id": "<thread_id>", "approved": true}'
-# the farmer's shelf, a new contract, the metrics
-curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY"
-curl -s localhost:8000/contracts -H "X-API-Key: $GARMAN_KEY" -F contract_id=k_002 -F file=@contract.pdf
-curl -s localhost:8000/metrics | grep '^garman_requests_total'
-```
-
-Every answer carries `X-Trace-Id`, the id of its line in `data/traces/` (in Docker, the `traces` volume). The routes, their codes and limits: "The service: architecture and API" below.
-
-### Drills: the fallback and the alert
-
-```bash
-MODEL_FAULTS=503 make serve        # Haiku 5.5 down: Haiku 4.5 answers; the alert after 3 such requests
-MODEL_FAULTS=503,503 make serve    # both down: 503 with Retry-After, never a 500
-```
 
 ## How the metrics are counted
 

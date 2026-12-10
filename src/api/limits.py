@@ -9,9 +9,10 @@ requests a minute that is fine, and it is one counter per key.
 Dollars: the key's counter of the UTC day, with INCRBYFLOAT. A run holds the most it may cost
 (the agent's max_cost_usd) before it starts, and gives back the rest when its real cost (the
 trace) is known (app.py). A run cut short leaves no trace, but the model was paid for its tokens:
-its hold stays, so leaving early is no way around the budget. Holding first also counts requests
-at once: each holds its part before any runs. The check runs before a run, so the budget may
-still be passed by the last run's own cost, which max_cost_usd bounds.
+its hold stays, so leaving early is no way around the budget. The budget is soft (#69): the check
+reads the counter before the hold, so requests at once near the limit all pass it; the hold is
+the main model's max_cost_usd, while a run on the fallback may cost more; and a run that raises
+gets its whole hold back.
 
 Money and time are counted here in Python, never by the model. The `now` is always given, so
 the tests need no waiting.

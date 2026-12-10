@@ -10,7 +10,7 @@ model: haiku-5.5
 # agent's 100K it stopped after two tools, before the clause that answers. So it has limits of its
 # own: 300K tokens, six calls; and 0.12 USD, which the prompt cache keeps it under (the first call
 # writes ≈ 49K at 1.25 × 1.0 USD per 1M ≈ 0.061 USD, each next one reads them for ≈ 0.005 USD).
-# The CLI runs of stage 3 (make agent-tasks) run without a fallback.
+# The CLI runs of stage 3 (make agent) run without a fallback.
 fallback:
   model: haiku-4.5
   max_cost_usd: 0.12

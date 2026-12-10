@@ -2,16 +2,18 @@
 
 English · [Українська](README.uk.md)
 
-Garman reads a grain trader's contract for a farmer with up to 5,000 ha: it finds the risks with a reference to the clause or the law, counts penalties and the net price of an offer in hryvnias, and answers the farmer's questions about the contract. It runs as an API service with a web page for the farmer; a Telegram bot is a later step. This is a course project of four stages, each grown from the one before; all four are ready for review.
+Garman helps farmers with up to 5,000 hectares check grain contracts before signing. It answers questions about the contract, points to the clauses or laws behind each risk it flags, and calculates penalties and the net price of an offer in hryvnias. You can try it on the web page or through the API. The Telegram bot is planned for later. The course project has four stages, each building on the last.
 
 ## Start here
 
 ### Run it
 
-Needs [Docker](https://docs.docker.com/get-docker/) running and [uv](https://docs.astral.sh/uv/getting-started/installation/) (for `make api-key`):
+You need [Docker](https://docs.docker.com/get-docker/) running and [uv](https://docs.astral.sh/uv/getting-started/installation/) for `make api-key`.
+
+Until stage 4 is merged into `main`, add `--branch feature/stage-4-service` after `git clone` to try the service.
 
 ```bash
-git clone <repository-url> garman && cd garman
+git clone https://github.com/yuriiant-md/garman.git garman && cd garman
 cp .env.example .env              # put your ANTHROPIC_API_KEY in it
 make api-key FARMER=farmer_c      # prints a key once and a GARMAN_API_KEYS=… line: add that line to .env
 docker compose up --build         # or: make up
@@ -23,17 +25,17 @@ Open `http://127.0.0.1:8000/`, sign in with the printed key and ask «Які в 
 
 | Stage | What it does | Result | Try it | Read more |
 | --- | --- | --- | --- | --- |
-| 4. The service | the stage 3 agent behind an API: keys, a rate limit and a day's budget, an answer cache, a fallback model, guardrails, a trace, `/metrics` and an alert, the farmer's page | e2e p50 6.6 s, p95 14.6 s; 1000 requests cost $1.38 instead of $5.54 with prompt caching (−75%) | `make up` | "Reproduce stage 4", "The service: architecture and API"; `REPORT.md`, stage 4 |
-| 3. Agents | a LangGraph agent on Claude Haiku 5.5 with two MCP servers of its own, the stage 2 search, memory, and three actions that wait for the farmer's yes | 27 tasks checked in plain Python: pass^3 93% at the hand-in, 96% on the final code; no action without the farmer's yes | `make agent-demo`, about $0.03 | "Reproduce stage 3", "MCP servers (stage 3)"; `REPORT.md`, stage 3 |
-| 2. RAG | answers about the contract and the law with a source for every claim; search in Qdrant (bge-m3 + BM25, a reranker) | the LLM judge agrees with the author's manual marks on 95% of checks and 83% of claims (80% needed) | `make rag`, free | "Reproduce stage 2", "How search works" and after; `REPORT.md`, stage 2 |
-| 1. Extraction | the deal terms from "dirty" texts into a Pydantic schema; paid models compared | Claude Haiku 5.5 with prompt v2: 85% of fields right on the golden set, 2.9% invented, $2.57 per 1000 contracts | `make metrics`, free; `make run`, about $12 | "Reproduce stage 1"; `REPORT.md`, stage 1 |
+| 4. The service | Ask about a contract or upload one from the web page. The API controls access, limits requests and switches to a backup model if the main one is unavailable. | In the benchmark with prompt caching, the median response time was 7.0 s and 95% of requests finished within 15.1 s. Estimated cost per 1,000 requests fell from $5.54 to $1.38 (−75%). | `make up` | [Reproduce stage 4](#reproduce-stage-4) |
+| 3. Agents | The agent searches contracts and laws, remembers context and asks before making changes. | 26 of 27 tasks passed in all three runs on the latest tested version. In those runs, no action requiring confirmation ran without it. | `make agent-demo`, about $0.03 | [Reproduce stage 3](#reproduce-stage-3) |
+| 2. Search with sources | Find answers about contracts and laws, with a source for each claim. | The model that grades answers agreed with the author's ratings on 95% of checks and 83% of claims (target: 80%). | `make rag`, free | [Reproduce stage 2](#reproduce-stage-2) |
+| 1. Extraction | Pull deal terms out of messy texts and compare how well the models do. | Claude Haiku 5.5 with prompt v2 got 85% of fields right on the hand-labeled set and invented 2.9%. Estimated cost: $2.57 per 1,000 contracts. | `make metrics`, free; `make run`, about $12 | [Reproduce stage 1](#reproduce-stage-1) |
 
 ### In 10 minutes
 
-1. This section and the run above.
-2. "The service: architecture and API": the diagram of six layers and what each does.
-3. "Stage 4 requirements" under "Where things are": every requirement of the course, with its code and its proof.
-4. `REPORT.md`, stage 4: what was measured and chosen, and why (in Ukrainian).
+1. [Run it](#run-it) and try a question about a contract.
+2. [The service: architecture and API](#the-service-architecture-and-api-stage-4) shows how the six layers fit together.
+3. [Stage 4 requirements](#stage-4-requirements) maps each course requirement to its implementation and evidence.
+4. [Stage 4 report](REPORT.md#етап-4-сервіс) explains what was measured, what worked and what did not (in Ukrainian).
 
 The rest of this file is a reference: each "How …" section explains one part. `REPORT.md` reports every stage, the newest first; `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. All three are in Ukrainian.
 
@@ -68,7 +70,8 @@ Then `http://127.0.0.1:8000/` is the farmer's page (sign in with the key `make a
 ### Ask it with curl
 
 ```bash
-export GARMAN_KEY=<the key make api-key printed>
+# Replace REPLACE_WITH_YOUR_KEY with the key printed by make api-key.
+export GARMAN_KEY='REPLACE_WITH_YOUR_KEY'
 # one JSON when the run ends
 curl -s localhost:8000/ask -H "X-API-Key: $GARMAN_KEY" -H 'Content-Type: application/json' \
      -d '{"question": "Які в мене договори?"}'
@@ -159,7 +162,7 @@ Stage 1 grew in three steps. The first matrix compared Claude Haiku 4.5 with the
 ### 1. Install
 
 ```bash
-git clone <repository-url> garman
+git clone https://github.com/yuriiant-md/garman.git garman
 cd garman
 make install    # = uv sync
 ```
@@ -696,11 +699,19 @@ flowchart TB
 | `GET /` | the demo page | no | no |
 | `GET /docs` | the OpenAPI schema and a page to try the routes | no | no |
 
-**Schemas.** Every body and answer is a Pydantic model (`src/api/schemas.py`): a question of 1 to 2000 characters, a `thread_id` of its pattern, a strict `approved`; a body that does not fit is a 422 before anything runs. `AskResponse` carries the answer, `stop_reason`, `awaiting` (the actions waiting for a yes), the steps, `cost_usd`, `latency_s`, `cached`, `withdrawn` and `trace_id`. Every refusal is an `ErrorOut`: a message in Ukrainian for the farmer and, on a 429 or 503, `retry_after_s`, the same as the `Retry-After` header.
+**Schemas.** The Pydantic models in `src/api/schemas.py` require a question of 1 to 2,000 characters, a `thread_id` in the expected format and a boolean for `approved`. `AskResponse` carries the answer, `stop_reason`, `awaiting` (actions waiting for confirmation), the steps, `cost_usd`, `latency_s`, `cached`, `withdrawn` and `trace_id`.
+
+- **HTTP errors.** Expected 4xx and 503 responses use `{"detail": ...}`. For a request that fails validation, `detail` is a list of errors (422); for a question blocked by the guardrails (422) or when all models are down (503), it is a message in Ukrainian. Other refusals use a short English message. For 429 and 503, the wait time is in the `Retry-After` header, not the body. An unexpected 500 uses `ErrorOut`: a message in Ukrainian without internal details.
+- **Streaming errors.** Once the stream has opened with HTTP 200, an `error` event can end it. Its `ErrorOut` payload can include `retry_after_s` because it is too late to send a `Retry-After` header.
+- **Partial result from `/confirm`.** If the action already ran but all models are down, `/confirm` returns HTTP 200 with a partial answer that shows what was done.
 
 **Async from end to end** (#48). The model is called with `AsyncAnthropic`, the graph runs with `ainvoke`, the MCP tools are awaited on the service's own event loop; what blocks (the search's embeddings and rerank, reading a PDF, the SQLite profile, the trace file) runs in a worker thread (`asyncio.to_thread`). So one process serves many farmers at once: a stream of one never stalls another. A farmer who closes the stream cancels the run, and the model stops writing.
 
-**Keys, the rate limit and the day's budget** (#50, `src/api/keys.py`, `limits.py`, `configs/service.yaml`). The key in `X-API-Key` names its farmer: none or an unknown one is a 401, a farmer not served here a 403. Each key may make 10 requests a minute (a fixed window in Redis, raised and given its expiry in one transaction) and spend $1 a UTC day. A run holds the most it may cost ($0.015) before it starts and gives back the rest when its real cost is known, so many requests at once cannot pass the budget together, and leaving early is no way around it. Past either limit: a 429 with `Retry-After` (the seconds left in the window, or until midnight UTC). Without Redis nothing can be counted, so a request is a 503: the limits fail closed, while the cache fails open (a miss).
+**Keys, request limits and the daily budget** (#50, `src/api/keys.py`, `limits.py`, `configs/service.yaml`). A missing or unknown `X-API-Key` gets a 401; a key for a farmer not served by this instance gets a 403. Redis counts up to 10 requests per minute per key in a fixed window, updating the counter and its expiry in one transaction.
+
+The $1 budget per UTC day is a **soft limit** (#69). Before each run, the service reserves $0.015 based on the main model's limit, then adjusts the charge to the actual cost. The budget check and reservation are separate, so simultaneous requests can pass the check before their reservations are recorded. A run on the backup model can cost up to $0.12. If the client disconnects mid-run, the reservation stays; if the run raises an exception, the service releases the whole reservation even if model calls have already cost money.
+
+Once either limit is reached, new requests get a 429 with `Retry-After` (seconds until the window ends or until midnight UTC). If Redis is unavailable, the service returns 503 when it cannot check limits and treats a failed cache lookup as a miss.
 
 ## The answer cache of the service (stage 4)
 

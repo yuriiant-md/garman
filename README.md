@@ -10,10 +10,10 @@ Garman helps farmers with up to 5,000 hectares check grain contracts before sign
 
 You need [Docker](https://docs.docker.com/get-docker/) running and [uv](https://docs.astral.sh/uv/getting-started/installation/) for `make api-key`.
 
-Until stage 4 is merged into `main`, add `--branch feature/stage-4-service` after `git clone` to try the service.
+Until stage 4 is merged into `main`, the service lives on the `feature/stage-4-service` branch, so the command below clones that branch.
 
 ```bash
-git clone https://github.com/yuriiant-md/garman.git garman && cd garman
+git clone --branch feature/stage-4-service https://github.com/yuriiant-md/garman.git garman && cd garman
 cp .env.example .env              # put your ANTHROPIC_API_KEY in it
 make api-key FARMER=farmer_c      # prints a key once and a GARMAN_API_KEYS=… line: add that line to .env
 docker compose up --build         # or: make up
@@ -709,7 +709,7 @@ flowchart TB
 
 **Keys, request limits and the daily budget** (#50, `src/api/keys.py`, `limits.py`, `configs/service.yaml`). A missing or unknown `X-API-Key` gets a 401; a key for a farmer not served by this instance gets a 403. Redis counts up to 10 requests per minute per key in a fixed window, updating the counter and its expiry in one transaction.
 
-The $1 budget per UTC day is a **soft limit** (#69). Before each run, the service reserves $0.015 based on the main model's limit, then adjusts the charge to the actual cost. The budget check and reservation are separate, so simultaneous requests can pass the check before their reservations are recorded. A run on the backup model can cost up to $0.12. If the client disconnects mid-run, the reservation stays; if the run raises an exception, the service releases the whole reservation even if model calls have already cost money.
+The $1 budget per UTC day is a **soft limit** (#69). Before each run, the service reserves $0.015 based on the main model's limit, then adjusts the charge to the actual cost. The budget check and reservation are separate, so simultaneous requests can pass the check before their reservations are recorded. A run on the backup model has its own threshold of $0.12, which is not a hard cap: limits are checked before each model call, so the last call can take a run past it. If the client disconnects mid-run, the reservation stays; if the run raises an exception, the service releases the whole reservation even if model calls have already cost money.
 
 Once either limit is reached, new requests get a 429 with `Retry-After` (seconds until the window ends or until midnight UTC). If Redis is unavailable, the service returns 503 when it cannot check limits and treats a failed cache lookup as a miss.
 
@@ -730,7 +730,7 @@ The cache only saves money: when Redis fails, a read is a miss and a write is sk
 
 When the main model (Haiku 5.5) is still down after the SDK's own retries (a timeout, a lost connection, a 429 or 5xx), the agent makes the same step again on the fallback, Haiku 4.5 (`fallback` in `configs/agent.yaml`, `src/agents/graph.py`), and stays on it to the end of the request: Haiku 5.5 needs its own thinking back in the dialogue, which Haiku 4.5 does not write. Haiku 4.5 reads the dialogue without Haiku 5.5's thinking blocks, is paid at its own prices and runs under limits of its own: `max_cost_usd: 0.12`, as it costs ten times as much and one of its calls would already pass the main limit of $0.015; and `max_tokens: 300000`, as it counts the same prompt and tool specs as ≈ 49K tokens a call, not Haiku 5.5's ≈ 16.5K. The live drill of 09.12 found the second one: under the agent's 100K, Haiku 4.5 stopped after two tools, before the clause that answers (`results/stage4/drill/2026-12-09/`). The trace names the model of each step (`steps[].model`). A malformed reply, a refusal or `max_tokens` do not fall back: another model is no cure for them.
 
-Every model down is never a 500. `/ask` and `/confirm` answer 503 with `Retry-After` (`unavailable_retry_s` in `configs/service.yaml`, 60 s); a stream, whose 200 is already sent, ends with an `error` event that carries `retry_after_s`. A stream tells a fallback as a `fallback` event (`step`, `model`): the text of that step so far was the failed call's, and the fallback writes it again. Such a run is never cached.
+Every model down is never a 500. `/ask` answers 503 with `Retry-After` (`unavailable_retry_s` in `configs/service.yaml`, 60 s); `/confirm` answers 200 with the partial answer, since the action has already run; a stream, whose 200 is already sent, ends with an `error` event that carries `retry_after_s`. A stream tells a fallback as a `fallback` event (`step`, `model`): the text of that step so far was the failed call's, and the fallback writes it again. Such a run is never cached.
 
 `MODEL_FAULTS` takes models down for a drill, one fault per model of the chain, the main one first; a model with a fault is never called:
 

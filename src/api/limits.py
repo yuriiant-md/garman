@@ -6,13 +6,13 @@ leave one that counts forever). Past the limit the answer is the seconds left in
 Retry-After. A fixed window lets up to twice the limit through around a window's edge; for 10
 requests a minute that is fine, and it is one counter per key.
 
-Dollars: the key's counter of the UTC day, with INCRBYFLOAT. A run holds the most it may cost
-(the agent's max_cost_usd) before it starts, and gives back the rest when its real cost (the
-trace) is known (app.py). A run cut short leaves no trace, but the model was paid for its tokens:
-its hold stays, so leaving early is no way around the budget. The budget is soft (#69): the check
-reads the counter before the hold, so requests at once near the limit all pass it; the hold is
-the main model's max_cost_usd, while a run on the fallback may cost more; and a run that raises
-gets its whole hold back.
+Dollars: the key's counter of the UTC day, with INCRBYFLOAT. A run holds the main model's
+configured threshold (the agent's max_cost_usd) before it starts, and gives back the rest when
+its real cost (the trace) is known (app.py). A run cut short leaves no trace, but the model was
+paid for its tokens: its hold stays, so leaving early is no way around the budget. The budget is
+soft (#69): the check reads the counter before the hold, so requests at once near the limit all
+pass it; the hold is the main model's max_cost_usd, while a run on the fallback may cost more;
+and a run that raises gets its whole hold back.
 
 Money and time are counted here in Python, never by the model. The `now` is always given, so
 the tests need no waiting.

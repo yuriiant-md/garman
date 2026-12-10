@@ -50,6 +50,9 @@ ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"  # a farmer or a contract: no dots, sla
 # "7.3", "10.6.1": the number only, no "п."; [0-9], not \d, which takes Arabic and other digits
 CLAUSE_PATTERN = r"[0-9]{1,3}(?:\.[0-9]{1,3}){1,3}"
 PDF_SUFFIX = ".pdf"
+# Beside a PDF the farmer uploaded (#76): .<contract_id>.uploaded. setup_farmers leaves that PDF
+# alone; the leading dot keeps the marker off the shelf, as ID_PATTERN takes no dot.
+UPLOADED_SUFFIX = ".uploaded"
 # An additional agreement to a contract is filed as <contract_id>_du<N> ("додаткова угода"):
 # k_001_du1 changes k_001. The number orders them; the dates are in the text, for the model.
 # 1-99 with no leading zero: du01 next to du1 would make two agreements no. 1.
@@ -63,6 +66,11 @@ PREAMBLE_CHARS = 800
 CACHE_SIZE = 32
 MAX_QUOTES = 20  # in one check_quotes call: a difference or two per term of a deal
 MAX_QUOTE_CHARS = 500  # a sentence or two of a clause; a longer one is a whole clause, not a quote
+
+
+def upload_marker(folder: Path, contract_id: str) -> Path:
+    """The marker of a contract the farmer uploaded into `folder`."""
+    return folder / f".{contract_id}{UPLOADED_SUFFIX}"
 
 
 class InvalidRequest(ValueError):

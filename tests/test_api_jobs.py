@@ -33,6 +33,7 @@ from src.api.uploads import (
     recover_after_restart,
     run_upload,
 )
+from src.servers.contract_access import upload_marker
 from tests.agent_fixtures import FakeModel, turn
 from tests.test_api import CONFIG, IDENTITY, KEY_B, make_desk, serve
 
@@ -95,6 +96,7 @@ async def test_an_upload_is_a_202_with_a_job_that_ends_done_and_the_contract_on_
         accepted = await upload(client, content)
         job_id = accepted.json()["job_id"]
         job = (await client.get(f"/jobs/{job_id}")).json()
+        listed = await client.get("/contracts")
 
     assert accepted.status_code == 202
     assert accepted.headers["Location"] == f"/jobs/{job_id}"
@@ -107,6 +109,9 @@ async def test_an_upload_is_a_202_with_a_job_that_ends_done_and_the_contract_on_
     assert "farmer" not in job  # the key names the farmer: the job's answer never does
     assert (desk.contracts / "k_002.pdf").read_bytes() == content
     assert not part_path(desk.contracts, "k_002").exists()
+    # setup_farmers keeps an uploaded PDF by its marker (#76); the shelf does not list the marker
+    assert upload_marker(desk.contracts, "k_002").is_file()
+    assert [c["contract_id"] for c in listed.json()["contracts"]] == ["k_002"]
 
 
 async def test_a_job_goes_queued_then_running_while_the_pdf_is_read_then_done(
@@ -222,6 +227,27 @@ async def test_a_contract_filed_meanwhile_under_the_same_id_is_never_replaced(
     assert not part_path(folder, "k_002").exists()
 
 
+async def test_a_marker_that_cannot_be_written_takes_the_contract_back_off_the_shelf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # an unmarked upload would stop the next compose up (#76): better the farmer uploads again
+    redis = fakeredis.FakeAsyncRedis()
+    folder = shelf_with_part(tmp_path)
+    monkeypatch.setattr(
+        "src.api.uploads.upload_marker", lambda folder, contract_id: folder / "gone" / "marker"
+    )
+
+    job = a_job(JobStatus.QUEUED, JobStage.RECEIVED)
+    await run_upload(
+        redis, job, folder, TTL_S, clock=lambda: AT, read=lambda path: Reading(1, 1)
+    )
+    failed = await read_job(redis, job.job_id)
+
+    assert failed is not None and failed.status is JobStatus.FAILED
+    assert failed.message == FAILED_MESSAGE
+    assert list(folder.iterdir()) == []
+
+
 def test_a_pdf_read_counts_its_pages_with_text_and_its_clauses(tmp_path: Path) -> None:
     folder = shelf_with_part(tmp_path, pdf_bytes(TWO_CLAUSES, "2.1. Payment in 5 days."))
 
@@ -283,7 +309,10 @@ async def test_a_part_left_long_ago_is_cleared_and_the_upload_goes_on(tmp_path: 
 
     assert reply.status_code == 202
     assert job["status"] == "done"
-    assert sorted(path.name for path in desk.contracts.iterdir()) == ["k_002.pdf"]
+    assert sorted(path.name for path in desk.contracts.iterdir()) == [
+        upload_marker(desk.contracts, "k_002").name,
+        "k_002.pdf",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -431,6 +460,30 @@ async def test_a_restart_marks_done_a_job_whose_contract_got_on_the_shelf(
     assert job is not None and (job.status, job.stage) == (JobStatus.DONE, JobStage.FILED)
     assert job.message is None
     assert await recover_after_restart(redis, root, TTL_S, now=AT) == ()
+
+
+async def test_a_restart_finishes_filing_a_contract_linked_before_its_marker(
+    tmp_path: Path,
+) -> None:
+    # killed between os.link and the marker: unmarked, the next compose up would stop (#76)
+    redis = fakeredis.FakeAsyncRedis()
+    root = tmp_path / "contracts"
+    folder = root / "farmer_a"
+    folder.mkdir(parents=True)
+    part = part_path(folder, "k_002")
+    part.write_bytes(b"%PDF-1.7 filed")
+    os.link(part, folder / "k_002.pdf")
+    running = a_job(JobStatus.RUNNING, JobStage.READING)
+    await save_job(redis, running, TTL_S)
+
+    assert await recover_after_restart(redis, root, TTL_S, now=AT) == ()
+    job = await read_job(redis, running.job_id)
+
+    assert job is not None and (job.status, job.stage) == (JobStatus.DONE, JobStage.FILED)
+    assert sorted(path.name for path in folder.iterdir()) == [
+        upload_marker(folder, "k_002").name,
+        "k_002.pdf",
+    ]
 
 
 async def test_a_job_is_kept_for_its_ttl_only() -> None:

@@ -14,6 +14,8 @@ no numbered clause (not a contract), or a file pymupdf cannot open; the log gets
 that error, never the path or the text. Any other error is a bug: the job fails with a plain
 "try again", and the log gets its traceback. A PDF that passes is filed as <contract_id>.pdf
 with os.link, which never replaces a file: a contract filed meanwhile under the same id stays.
+Beside it goes the marker .<contract_id>.uploaded (#76): compose runs setup_farmers on every
+`up`, on this same folder, and the marker tells it the PDF is the farmer's, not a stale one.
 
 A part with no job to end it (the request broke off after the file was saved, or the reply was
 never sent, so its BackgroundTask never ran) would hold the id with a 409. The upload's route
@@ -21,9 +23,9 @@ removes its part when it fails after saving it; a part older than STALE_PART_S, 
 takes that long to read, is removed by the next upload of the same id.
 
 A restart: a job's work dies with its process. recover_after_restart, at the start, ends every
-job not finished: `done` when its contract is on the shelf and its part gone (only the job's
-last save failed), else `lost`. Then it removes every part left, as no job of the new process
-has begun yet.
+job not finished: `done` when its contract is on the shelf (only the job's last save failed, or
+it was killed between the link and the marker; the marker is written then), else `lost`. Then
+it removes every part left, as no job of the new process has begun yet.
 """
 
 import asyncio
@@ -44,7 +46,7 @@ from src.api.jobs import Job, JobStage, JobStatus, active_jobs, save_job
 from src.documents.contract import NoTextError, contract_clauses, read_contract
 from src.documents.masking import FarmerIdentity
 from src.rag.structure import CLAUSE_REF
-from src.servers.contract_access import PDF_SUFFIX
+from src.servers.contract_access import PDF_SUFFIX, upload_marker
 
 # A contract of 100 text pages is under 2 MB; 20 MB leaves room for one with images in it
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -161,9 +163,17 @@ def read_upload(part: Path, contract_id: str, identity: FarmerIdentity) -> Readi
     return Reading(pages=len(document.parts), clauses=clauses)
 
 
-def file_contract(part: Path, target: Path) -> None:
-    """The part on the shelf under its name; FileExistsError when one is there already."""
+def file_contract(part: Path, target: Path, contract_id: str) -> None:
+    """The part on the shelf under its name, marked as the farmer's upload; FileExistsError
+    when one is there already. The marker comes after the link, so it never marks a PDF filed
+    by someone else; a marker that cannot be written takes the link back off the shelf, as an
+    unmarked upload would stop the next setup_farmers."""
     os.link(part, target)
+    try:
+        upload_marker(target.parent, contract_id).touch()
+    except BaseException:
+        target.unlink(missing_ok=True)  # our own link, made just above
+        raise
     part.unlink()
 
 
@@ -184,7 +194,7 @@ async def run_upload(
         await save_job(redis, running, ttl_s)
         reading = await asyncio.to_thread(read, part)
         target = folder / f"{job.contract_id}{PDF_SUFFIX}"
-        await asyncio.to_thread(file_contract, part, target)
+        await asyncio.to_thread(file_contract, part, target, job.contract_id)
     # every failure ends the job, or it would read `running` with nothing running it; _why
     # logs an unexpected one with its traceback
     except Exception as error:  # noqa: BLE001
@@ -241,14 +251,20 @@ async def recover_after_restart(
 
 
 def _filed(root: Path, jobs: tuple[Job, ...]) -> frozenset[str]:
-    """The jobs whose contract is on the shelf and whose part is gone: only their last save
-    failed. A job is made only when its id was free, so the PDF there is the job's own."""
-    return frozenset(
-        job.job_id
-        for job in jobs
-        if (root / job.farmer / f"{job.contract_id}{PDF_SUFFIX}").is_file()
-        and not part_path(root / job.farmer, job.contract_id).exists()
-    )
+    """The jobs whose contract got on the shelf: its part gone (only the last save failed), or
+    still there as the same file (killed between the link and the marker). The marker is
+    written for each, so the next setup_farmers keeps the PDF (#76). A job is made only when
+    its id was free, so the PDF there is the job's own."""
+    filed = set()
+    for job in jobs:
+        folder = root / job.farmer
+        target = folder / f"{job.contract_id}{PDF_SUFFIX}"
+        part = part_path(folder, job.contract_id)
+        if not target.is_file() or (part.exists() and not os.path.samefile(part, target)):
+            continue
+        upload_marker(folder, job.contract_id).touch()
+        filed.add(job.job_id)
+    return frozenset(filed)
 
 
 def _remove_parts(root: Path) -> None:

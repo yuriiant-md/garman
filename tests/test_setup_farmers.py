@@ -18,6 +18,7 @@ from src.documents.masking import (
     IDENTITY_NAME,
 )
 from src.rag.sources import DocType, load_sources
+from src.servers.contract_access import ContractShelf, upload_marker
 from src.tools.playbook import PLAYBOOKS_DIR
 
 SOURCES_HEADER = (
@@ -198,8 +199,68 @@ def test_a_pdf_left_in_a_farmers_folder_but_not_listed_stops_it_and_is_kept(
 
     # the server would still serve it: a contract moved to another farmer would break the 403 task
     assert code == 2
-    assert "farmer_a/old_009.pdf is not in" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "farmer_a/old_009.pdf is not in" in err
+    assert ".old_009.uploaded" in err  # a farmer's upload from before the markers (#76)
     assert (out / "farmer_a" / "old_009.pdf").exists()  # deleting a farmer's file is the user's
+
+
+def test_a_pdf_the_farmer_uploaded_is_kept_and_does_not_stop_the_run(
+    tmp_path: Path, raw: Path, sources: Path
+) -> None:
+    # compose runs setup on every `up`, on the volume where POST /contracts files uploads (#76)
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001")
+    out = tmp_path / "farmers"
+    (out / "farmer_a").mkdir(parents=True)
+    (out / "farmer_a" / "k_002.pdf").write_bytes(b"%PDF-uploaded")
+    upload_marker(out / "farmer_a", "k_002").touch()
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out)])
+
+    assert code == 0
+    shelf = ContractShelf(out, "farmer_a")
+    assert [summary.contract_id for summary in shelf.contracts()] == ["k_002", "own_001"]
+    assert (out / "farmer_a" / "k_002.pdf").read_bytes() == b"%PDF-uploaded"
+
+
+def test_a_listed_contract_under_the_id_of_an_upload_stops_it_and_keeps_the_upload(
+    tmp_path: Path, raw: Path, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (raw / "own" / IDENTITY_NAME).write_text("name: x\n", encoding="utf-8")
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_002", "farmer_a,own_001")
+    out = tmp_path / "farmers"
+    (out / "farmer_a").mkdir(parents=True)
+    (out / "farmer_a" / "own_001.pdf").write_bytes(b"%PDF-uploaded")
+    upload_marker(out / "farmer_a", "own_001").touch()
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out)])
+
+    assert code == 2
+    assert "farmer_a/own_001.pdf was uploaded by the farmer" in capsys.readouterr().err
+    assert (out / "farmer_a" / "own_001.pdf").read_bytes() == b"%PDF-uploaded"
+    # refused before anything is copied, the other row and the lists too
+    assert not (out / "farmer_a" / "own_002.pdf").exists()
+    assert not (out / "farmer_a" / IDENTITY_NAME).exists()
+
+
+def test_a_marker_whose_pdf_was_deleted_is_cleared_and_the_listed_contract_laid_out(
+    tmp_path: Path, raw: Path, sources: Path
+) -> None:
+    # left behind, it would hide the listed PDF from unlisted() once the list moved it away
+    farmers = write_farmers(tmp_path / "farmers.csv", "farmer_a,own_001")
+    out = tmp_path / "farmers"
+    (out / "farmer_a").mkdir(parents=True)
+    marker = upload_marker(out / "farmer_a", "own_001")
+    marker.touch()
+    args = ["--farmers", str(farmers), "--sources", str(sources), "--raw-root", str(raw)]
+
+    code = main([*args, "--out", str(out)])
+
+    assert code == 0
+    assert (out / "farmer_a" / "own_001.pdf").read_bytes() == b"%PDF-a"
+    assert not marker.exists()
 
 
 def test_a_bad_list_is_a_clear_message_and_exit_code_2(

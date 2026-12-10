@@ -10,10 +10,8 @@ Garman helps farmers with up to 5,000 hectares check grain contracts before sign
 
 You need [Docker](https://docs.docker.com/get-docker/) running and [uv](https://docs.astral.sh/uv/getting-started/installation/) for `make api-key`.
 
-Until stage 4 is merged into `main`, the service lives on the `feature/stage-4-service` branch, so the command below clones that branch.
-
 ```bash
-git clone --branch feature/stage-4-service https://github.com/yuriiant-md/garman.git garman && cd garman
+git clone https://github.com/yuriiant-md/garman.git garman && cd garman
 cp .env.example .env              # put your ANTHROPIC_API_KEY in it
 make api-key FARMER=farmer_c      # prints a key once and a GARMAN_API_KEYS=… line: add that line to .env
 docker compose up --build         # or: make up

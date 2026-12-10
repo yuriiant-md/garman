@@ -10,10 +10,8 @@
 
 Потрібні запущений [Docker](https://docs.docker.com/get-docker/) і [uv](https://docs.astral.sh/uv/getting-started/installation/) для `make api-key`.
 
-Поки етап 4 не злитий у `main`, сервіс живе на гілці `feature/stage-4-service`, тож команда нижче клонує саме її.
-
 ```bash
-git clone --branch feature/stage-4-service https://github.com/yuriiant-md/garman.git garman && cd garman
+git clone https://github.com/yuriiant-md/garman.git garman && cd garman
 cp .env.example .env              # впишіть свій ANTHROPIC_API_KEY
 make api-key FARMER=farmer_c      # друкує ключ один раз і рядок GARMAN_API_KEYS=…: додайте цей рядок у .env
 docker compose up --build         # або: make up

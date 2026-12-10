@@ -17,10 +17,16 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError,
 
 from src.agents.faults import RetryPolicy
 from src.agents.profile import FactKey
+from src.extraction.metrics import TOKENS_PER_PRICE_UNIT
 from src.extraction.metrics import cost_usd as tokens_cost_usd
 from src.extraction.run import MODELS
 
 AGENT_CONFIG_PATH = Path("configs/agent.yaml")
+# The prompt cache (#57), 5-minute entries: a token written costs 1.25 of the input price, a
+# token read 0.1 (Anthropic's pricing page, checked 07.12.2026 for Haiku 5.5 and Haiku 4.5, the
+# agent's two models). Other models may differ: Sonnet 5.5 and Opus 5.5 read at 0.05.
+CACHE_WRITE_PRICE_FACTOR = 1.25
+CACHE_READ_PRICE_FACTOR = 0.1
 
 
 class StopReason(StrEnum):
@@ -30,7 +36,10 @@ class StopReason(StrEnum):
     MAX_STEPS = "max_steps"
     BUDGET = "budget"  # tokens or dollars
     TIMEOUT = "timeout"  # the whole request took too long
-    ERROR = "error"  # the model call failed after the SDK's retries
+    # the model's reply cannot be acted on: malformed, refused, cut by max_tokens
+    ERROR = "error"
+    # every model of the chain is down after the SDK's retries: busy, out of reach (#52)
+    UNAVAILABLE = "unavailable"
     # not a limit: a tool with a side effect waits for the farmer's yes (graph.py, Agent.resume)
     AWAITING_CONFIRMATION = "awaiting_confirmation"
 
@@ -45,6 +54,18 @@ class Limits(BaseModel):
     max_cost_usd: float = Field(gt=0)
     tool_timeout_s: float = Field(gt=0)  # the tool calls of one turn run in parallel within it
     request_timeout_s: float = Field(gt=0)  # the whole request
+
+
+class Waiting(BaseModel):
+    """How long, and how many, runs of one agent may wait for the farmer's yes (graph.py).
+
+    The service (#50) keeps them in memory: a farmer who never answers must not keep them there
+    for good. The CLI asks and resumes at once, so it sets none."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ttl_s: float = Field(gt=0)
+    max_threads: PositiveInt
 
 
 class FeedbackConfig(BaseModel):
@@ -87,6 +108,18 @@ class MemoryConfig(BaseModel):
         return self
 
 
+class FallbackConfig(BaseModel):
+    """The model the agent thinks with when its own is down (#52), and its own limits: a dearer
+    model would stop at the main model's cost limit after its first call, and one that counts the
+    same prompt as more tokens at its token limit before the tool that answers."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str  # a section of configs/models.yaml, not the main model's
+    max_cost_usd: float = Field(gt=0)
+    max_tokens: int | None = Field(default=None, gt=0)  # None: the agent's own (limits)
+
+
 class AgentConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -94,6 +127,7 @@ class AgentConfig(BaseModel):
     limits: Limits
     memory: MemoryConfig
     retries: RetryPolicy = RetryPolicy()
+    fallback: FallbackConfig | None = None  # the service's; the CLI runs of stage 3 use none
 
     @model_validator(mode="after")
     def _retries_fit_the_tool_timeout(self) -> Self:
@@ -117,32 +151,61 @@ def load_agent_config(path: Path = AGENT_CONFIG_PATH) -> AgentConfig:
         raise ValueError(f"{path}: {error}") from error
     if config.model not in MODELS:
         raise ValueError(f"{path}: model {config.model!r} is not a section of configs/models.yaml")
+    if config.fallback is not None:
+        fallback = config.fallback.model
+        if fallback not in MODELS:
+            raise ValueError(
+                f"{path}: fallback {fallback!r} is not a section of configs/models.yaml"
+            )
+        if fallback == config.model:
+            raise ValueError(f"{path}: fallback {fallback!r} is the main model: it falls with it")
     return config
 
 
 class Usage(BaseModel):
-    """What a run has spent so far. Immutable: each model call makes a new Usage."""
+    """What a run has spent so far. Immutable: each model call makes a new Usage.
+
+    With the prompt cache (#57) a call's prompt is three counts: the uncached rest
+    (input_tokens, as the API names it), what it wrote to the cache and what it read from it.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     steps: int = 0  # model calls made
-    input_tokens: int = 0
+    input_tokens: int = 0  # the prompt's uncached part
     output_tokens: int = 0
     cost_usd: float = 0.0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     @property
     def tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
+        """Every token of every call, cached or not: the limit must not grow with the cache."""
+        cached = self.cache_write_tokens + self.cache_read_tokens
+        return self.input_tokens + cached + self.output_tokens
 
     def add_call(
-        self, *, input_tokens: int, output_tokens: int, prices: tuple[float, float]
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        prices: tuple[float, float],
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
     ) -> "Usage":
         """This usage plus one model call; prices are USD per 1M input and output tokens."""
+        price_input = prices[0]
+        cached = (
+            cache_write_tokens * price_input * CACHE_WRITE_PRICE_FACTOR
+            + cache_read_tokens * price_input * CACHE_READ_PRICE_FACTOR
+        ) / TOKENS_PER_PRICE_UNIT
         return Usage(
             steps=self.steps + 1,
             input_tokens=self.input_tokens + input_tokens,
             output_tokens=self.output_tokens + output_tokens,
-            cost_usd=self.cost_usd + tokens_cost_usd(input_tokens, output_tokens, *prices),
+            cost_usd=self.cost_usd + tokens_cost_usd(input_tokens, output_tokens, *prices) + cached,
+            cache_write_tokens=self.cache_write_tokens + cache_write_tokens,
+            cache_read_tokens=self.cache_read_tokens + cache_read_tokens,
         )
 
 

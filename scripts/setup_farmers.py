@@ -10,7 +10,10 @@ server denies a symlink out of the farmer's folder. The reviewer's masking lists
 is the farmer's identity.yaml, the farmer's own details the server masks first (#7). Every
 row is checked before anything is copied. A PDF in a farmer's folder that the list does not name
 stops the run with exit code 2, so `make agent` does not start on a stale layout; it is never
-deleted, that is the user's to do. Nothing laid out here goes to git: data/raw/ is ignored.
+deleted, that is the user's to do. A PDF the farmer uploaded through POST /contracts has a
+marker beside it (.<contract_id>.uploaded) and is left alone; a listed contract under the id of
+such an upload stops the run before anything is copied. Nothing laid out here goes to git:
+data/raw/ is ignored.
 """
 
 import argparse
@@ -31,7 +34,7 @@ from src.documents.masking import (
     IDENTITY_NAME,
 )
 from src.rag.sources import DocFormat, DocType, Source, load_sources
-from src.servers.contract_access import ID_PATTERN
+from src.servers.contract_access import ID_PATTERN, upload_marker
 from src.servers.contracts_server import DEFAULT_CONTRACTS_DIR
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +96,21 @@ def lay_out(
     by_id = {source.doc_id: source for source in sources}
     pdfs = {contract: _pdf(contract.contract_id, by_id, raw_root) for contract in contracts}
     lists = _masking_lists(pdfs)
+    stale = []
+    for contract in contracts:
+        folder = out / contract.farmer_id
+        marker = upload_marker(folder, contract.contract_id)
+        if not marker.exists():
+            continue
+        if not (folder / f"{contract.contract_id}{PDF_SUFFIX}").exists():
+            stale.append(marker)  # its upload deleted by hand: the marker would hide this one
+            continue
+        raise ValueError(
+            f"{contract.farmer_id}/{contract.contract_id}{PDF_SUFFIX} was uploaded by the "
+            "farmer: copying the listed one would replace it; give one of them another id"
+        )
+    for marker in stale:
+        marker.unlink()
     copied = []
     for contract, pdf in pdfs.items():
         target = out / contract.farmer_id / f"{contract.contract_id}{PDF_SUFFIX}"
@@ -104,7 +122,8 @@ def lay_out(
 
 
 def unlisted(contracts: Iterable[FarmerContract], out: Path) -> list[Path]:
-    """PDFs in the folders of the listed farmers that the list does not name."""
+    """PDFs in the folders of the listed farmers that the list does not name, but for the
+    farmer's own uploads (a marker beside them, #76)."""
     listed = {(c.farmer_id, f"{c.contract_id}{PDF_SUFFIX}") for c in contracts}
     folders = sorted({out / farmer_id for farmer_id, _ in listed})
     return [
@@ -113,6 +132,7 @@ def unlisted(contracts: Iterable[FarmerContract], out: Path) -> list[Path]:
         if folder.is_dir()
         for path in sorted(folder.glob(f"*{PDF_SUFFIX}"))
         if (folder.name, path.name) not in listed
+        and not upload_marker(folder, path.stem).exists()
     ]
 
 
@@ -209,7 +229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for path in left:
         print(
             f"{path.parent.name}/{path.name} is not in {args.farmers.name}, yet the server serves "
-            "it: delete it by hand, or give it to the farmer in the list",
+            "it: delete it by hand, or give it to the farmer in the list; if the farmer uploaded "
+            f"it, mark it: touch {upload_marker(path.parent, path.stem)}",
             file=sys.stderr,
         )
     # a contract moved to another farmer but left here would answer instead of the 403

@@ -1,0 +1,36 @@
+# The service (stage 4, make serve): what one API key may ask, how long answers are kept.
+# Read by src/api/config.py at the start; a broken value stops the start.
+
+# Requests per key in a fixed window; the next one is a 429 with Retry-After (src/api/limits.py).
+rate_limit:
+  requests: 10
+  window_s: 60
+
+# Dollars per key per UTC day, counted from each run's real cost; then 429 until midnight.
+# A run already started may pass it by its own cost: the cost is known only at its end.
+daily_budget_usd: 1.0
+
+# How long an answer is served from the cache (src/api/cache.py).
+cache_ttl_s: 86400
+
+# Every model down (the main one and its fallback, configs/agent.yaml): a 503 with this
+# Retry-After, in seconds (#52). An outage of the API seldom ends sooner.
+unavailable_retry_s: 60
+
+# The one alert (#54, src/observability/alert.py): the main model failed (a fallback, or every
+# model down) on `failures` requests within `window_s` seconds; then no second one for
+# `cooldown_s`. It goes to Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_ALERT_CHAT_ID are set
+# (.env), else to the log at ERROR.
+alert:
+  failures: 3
+  window_s: 600
+  cooldown_s: 1800
+
+# How long the status of a contract upload is kept in Redis after its last change, in seconds
+# (#55, src/api/jobs.py): GET /jobs/{id} is a 404 after it; the contract stays on the shelf.
+job_ttl_s: 604800
+
+# Runs waiting for the farmer's yes (/confirm), kept in memory per farmer (graph.py).
+waiting:
+  ttl_s: 86400
+  max_threads: 20

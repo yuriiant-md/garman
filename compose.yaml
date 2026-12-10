@@ -1,0 +1,122 @@
+# The service of stage 4 with what it needs (#51): Qdrant (the stage 2 search index), Redis (the
+# limits and the answer cache), a one-off setup and the API.
+#   docker compose up --build          # everything; http://127.0.0.1:8000/docs
+#   docker compose up -d qdrant redis  # only the stores, for make serve on this machine
+# Each service starts when what it needs is healthy. The first `up` downloads the models (2.7 GB)
+# and builds the index: minutes; the next ones reuse both from their volumes.
+# In Docker the service serves farmer_c, whose contracts are synthetic and in git: the only
+# farmer a fresh clone has (as make agent-demo). The API keys come from .env (GARMAN_API_KEYS).
+
+x-garman: &garman
+  build: .
+  image: garman:local
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.0  # the same version as qdrant-client in pyproject.toml
+    ports:
+      # Only this machine can connect: the server runs without an API key.
+      - "127.0.0.1:6333:6333"  # REST
+      - "127.0.0.1:6334:6334"  # gRPC
+    volumes:
+      - qdrant_storage:/qdrant/storage  # the index survives a container restart
+    healthcheck:
+      # the image has no curl or wget: bash asks /readyz over its own TCP socket
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          && printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3
+          && grep -q ' 200 ' <&3
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8.2.3-alpine  # the same major.minor as the redis client in pyproject.toml
+    # appendonly: what each key spent today survives a restart, so a restart is no new budget
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"  # only this machine: no password, as for Qdrant
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Runs once and ends: renders farmer_c's contracts to PDF and lays them out for the MCP
+  # server, then builds the index (only when it is stale, so a second `up` takes seconds).
+  setup:
+    <<: *garman
+    command:
+      - sh
+      - -c
+      - >-
+        python -m scripts.render_contracts
+        && python -m scripts.setup_farmers --only farmer_c
+        && python -m scripts.index_rag
+    environment:
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - farmers:/app/data/raw/farmers
+      - models:/home/garman/.cache/fastembed
+    depends_on:
+      qdrant:
+        condition: service_healthy
+
+  api:
+    <<: *garman
+    # ANTHROPIC_API_KEY, GARMAN_API_KEYS: copy .env.example to .env first. Not required, so a
+    # clone without .env still runs `docker compose up -d qdrant` for stage 2; the api without
+    # its keys refuses every request (401), and without the API key it cannot answer.
+    env_file:
+      - path: .env
+        required: false
+    init: true  # a small init as PID 1 passes signals to uvicorn and reaps the MCP servers
+    # uvicorn waits up to 30 s for the open requests; Docker's default 10 s would kill a run
+    # midway, losing its trace and the give-back of its budget hold
+    stop_grace_period: 40s
+    environment:
+      # the stores by their names on compose's network; these win over .env
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+    ports:
+      - "127.0.0.1:8000:8000"  # only this machine; a public deploy is #60
+    volumes:
+      # not read-only: POST /contracts files an uploaded PDF on the farmer's shelf (#55)
+      - farmers:/app/data/raw/farmers
+      - models:/home/garman/.cache/fastembed
+      - memory:/app/data/memory  # the farmers' profiles and corrections
+      - outbox:/app/data/outbox  # the reminders the agent saves
+      - traces:/app/data/traces  # the requests' traces
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      # healthy once the lifespan has opened everything (the models load for about a minute)
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+
+volumes:
+  qdrant_storage:
+  redis_data:
+  farmers:
+  models:
+  memory:
+  outbox:
+  traces:

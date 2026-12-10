@@ -104,6 +104,8 @@ class RunSummary(BaseModel):
     cost_per_task_usd: float
     latency_p50_s: float
     latency_p95_s: float
+    brief_checked: int  # final answers held to the short shape (#62); 0 in a run before it
+    brief_failed: tuple[str, ...]  # ids of the tasks whose final answer does not keep it
 
 
 async def run_task(
@@ -169,6 +171,7 @@ def summarize(results: Sequence[TaskResult]) -> RunSummary:
     latencies = [result.latency_s for result in results]
     cost = sum(result.cost_usd for result in results)
     passed = sum(result.passed for result in results)
+    checked = [result for result in results if result.brief_failures is not None]
     return RunSummary(
         tasks=count,
         passed=passed,
@@ -181,6 +184,8 @@ def summarize(results: Sequence[TaskResult]) -> RunSummary:
         cost_per_task_usd=cost / count,
         latency_p50_s=percentile(latencies, 50),
         latency_p95_s=percentile(latencies, 95),
+        brief_checked=len(checked),
+        brief_failed=tuple(result.task_id for result in checked if result.brief_failures),
     )
 
 
@@ -217,7 +222,18 @@ def metric_rows(summary: RunSummary) -> tuple[tuple[str, str], ...]:
         ("Кроків на задачу", f"{summary.steps_mean:.1f} у середньому, до {summary.steps_max}"),
         ("Вартість", f"${summary.cost_usd:.4f} разом, ${summary.cost_per_task_usd:.4f} на задачу"),
         ("Час відповіді", f"p50 {summary.latency_p50_s:.1f} с, p95 {summary.latency_p95_s:.1f} с"),
+        ("Коротка форма відповіді", _brief_value(summary)),
     )
+
+
+def _brief_value(summary: RunSummary) -> str:
+    if not summary.brief_checked:
+        return "не перевірялась"
+    kept = summary.brief_checked - len(summary.brief_failed)
+    value = f"{kept} з {summary.brief_checked} відповідей"
+    if not summary.brief_failed:
+        return value
+    return f"{value} (не тримають: {', '.join(summary.brief_failed)})"
 
 
 def _memory(task: Task, setup: RunnerSetup, folder: Path) -> Memory:

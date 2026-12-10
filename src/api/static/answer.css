@@ -1,0 +1,342 @@
+/* Garman, an answer as the farmer reads it (#62, #67): the steps as a timeline, the answer
+   as a card of numbered points with its clauses and sums marked (answer.js), its details
+   folded, and the questions before it under «Раніше». The colours are style.css's. */
+
+/* the steps as a timeline: a dot each, the one in work pulsing */
+
+.steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 0;
+  max-width: var(--column);
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 13px;
+  list-style: none;
+}
+
+.steps:empty {
+  display: none;
+}
+
+.step {
+  position: relative;
+  flex: 1 1 150px;
+  padding: 18px 12px 0 0;
+}
+
+.step::before {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--band);
+  content: "";
+}
+
+.step::after {
+  position: absolute;
+  top: 7.5px;
+  right: 10px;
+  left: 18px;
+  height: 1px;
+  background: var(--line-strong);
+  content: "";
+}
+
+.step:last-child::after {
+  display: none;
+}
+
+.step--busy {
+  color: var(--ink);
+}
+
+.step--busy::before {
+  background: var(--faint);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.step--warn {
+  color: var(--danger);
+}
+
+.step--warn::before {
+  background: var(--danger);
+}
+
+/* the model's words before its tools: a line of its own, under the dots */
+.step--note {
+  flex-basis: 100%;
+  padding-top: 0;
+  padding-left: 18px;
+  font-style: italic;
+}
+
+.step--note::before {
+  top: 7px;
+  width: 6px;
+  height: 6px;
+  background: var(--line-strong);
+  box-shadow: none;
+}
+
+.step--note::after {
+  display: none;
+}
+
+/* --- the thread: the answer in work, the questions before it */
+
+.thread {
+  flex: 1;
+  padding: 28px 48px 40px;
+}
+
+#current:empty {
+  display: none;
+}
+
+.answer {
+  display: grid;
+  gap: 14px;
+  max-width: var(--column);
+  padding: 22px 26px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--card);
+  animation: rise 0.3s var(--ease);
+}
+
+.answer:focus {
+  outline: none; /* focused by the page after a yes or no, not by the farmer */
+}
+
+.answer__body {
+  overflow-wrap: anywhere;
+}
+
+.answer__body:empty {
+  display: none;
+}
+
+.answer__body > * + *,
+.answer__details > * + * {
+  margin-top: 0.75em;
+}
+
+/* the points: a numbered row each, the number in a small box */
+.answer__body ul,
+.answer__body ol {
+  margin: 0;
+  padding: 0;
+  counter-reset: point;
+  list-style: none;
+}
+
+.answer__body li {
+  position: relative;
+  padding: 12px 0 12px 44px;
+  border-bottom: 1px solid var(--line);
+  counter-increment: point;
+}
+
+.answer__body li:first-child {
+  padding-top: 2px;
+}
+
+.answer__body li::before {
+  position: absolute;
+  top: 10px;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  color: var(--muted);
+  content: counter(point);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.answer__body li:first-child::before {
+  top: 0;
+}
+
+.answer__body strong {
+  font-weight: 650;
+}
+
+.mark {
+  padding: 0 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.mark--cite {
+  border: 1px solid var(--cite-line);
+  background: var(--cite);
+  color: var(--cite-ink);
+  font-size: 0.88em;
+  font-weight: 600;
+}
+
+.mark--sum {
+  padding: 0 4px;
+  background: var(--sum);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* an answer's details (#62): folded under the points, opened by the farmer */
+.answer__more {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.answer__more::-webkit-details-marker,
+.earlier__item > summary::-webkit-details-marker {
+  display: none;
+}
+
+.answer__more::after,
+.earlier__item > summary::after {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentcolor;
+  border-bottom: 1.5px solid currentcolor;
+  content: "";
+  transform: rotate(45deg);
+  transition: transform 0.15s var(--ease);
+}
+
+.answer__details[open] > .answer__more::after,
+.earlier__item[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+.answer__details[open] > .answer__more {
+  margin-bottom: 4px;
+}
+
+.answer--live .answer__body > :last-child::after {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--ink);
+  content: "";
+  vertical-align: middle;
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.answer__confirm {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--band);
+}
+
+.answer__actions {
+  margin: 0;
+  padding-left: 1.2em;
+}
+
+.answer__buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.answer__problem {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 14px;
+}
+
+.answer__meta {
+  color: var(--faint);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.answer__meta:empty {
+  display: none;
+}
+
+/* the questions before: one line each, opened to read again */
+
+.earlier {
+  max-width: var(--column);
+  margin-top: 28px;
+}
+
+#current:empty + .earlier {
+  margin-top: 0;
+}
+
+.earlier__title {
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.earlier__item {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.earlier__item + .earlier__item {
+  margin-top: 8px;
+}
+
+.earlier__item > summary {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 18px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+
+.earlier__item[open] {
+  padding-bottom: 14px;
+}
+
+.earlier__item .steps,
+.earlier__item .answer {
+  margin: 0 14px;
+}
+
+.earlier__item .steps {
+  margin-bottom: 14px;
+}
+
+.earlier__item .step::before {
+  box-shadow: 0 0 0 3px var(--page);
+}
+
+@media (width < 900px) {
+  .answer {
+    padding: 16px 16px 14px;
+  }
+}

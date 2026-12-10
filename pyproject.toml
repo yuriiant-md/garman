@@ -4,21 +4,28 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "anthropic>=1.15.0",
+    "fastapi>=0.165.1",
     "fastembed>=0.9.1",
     "httpx>=0.28.1",
+    "httpx2>=2.13.1",
     "jsonschema>=4.26.0",
     "langgraph>=1.2.22",
     "mcp>=2.3.0",
     "ollama>=0.6.3",
     "openai>=3.37.0",
+    "prometheus-client>=0.26.0",
     "pydantic>=2.14.1",
     "pymupdf>=1.28.2",
+    "python-multipart>=0.0.34",
     "pyyaml>=6.0.3",
     "qdrant-client>=1.20.0",
+    "redis>=8.2.0",
+    "uvicorn>=0.54.0",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis>=2.41.0",
     "mypy>=2.4.0",
     "pytest>=9.1.1",
     "types-jsonschema>=4.26.0.20261006",

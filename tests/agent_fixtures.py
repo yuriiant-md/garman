@@ -6,7 +6,7 @@ from anthropic.types import MessageParam, ToolParam
 from pydantic import JsonValue
 
 from src.agents.limits import FeedbackConfig, MemoryConfig
-from src.agents.model import ModelTurn, ToolRequest
+from src.agents.model import ModelTurn, TextSink, ToolRequest
 from src.agents.profile import FactKey
 
 # configs/agent.yaml `memory`, for the tests that build an AgentConfig by hand
@@ -37,12 +37,22 @@ class FakeModel:
         self.requests: list[dict[str, object]] = []
 
     async def call(
-        self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
     ) -> ModelTurn:
         self.requests.append({"system": system, "messages": list(messages), "tools": list(tools)})
         outcome = self.script.pop(0) if len(self.script) > 1 else self.script[0]
         if isinstance(outcome, Exception):
             raise outcome
+        if on_text is not None:  # the text in two chunks, as a stream would give it
+            half = len(outcome.text) // 2
+            for chunk in (outcome.text[:half], outcome.text[half:]):
+                if chunk:
+                    on_text(chunk)
         return outcome
 
 

@@ -1,0 +1,32 @@
+# What never goes into the image (#51): secrets, the local environment, the farmers' data and
+# what the service does not read. The image holds the code, configs, prompts, tools and the
+# corpus chunks (data/rag/); the farmers' contracts, memory and the models come from volumes.
+
+# secrets and the author's local notes
+.env
+.env.*
+CLAUDE.md
+docs/
+.claude/
+
+# the local environment: the image builds its own .venv from uv.lock
+.venv/
+.git/
+.github/
+**/__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# the farmers' own data, never in the image
+data/raw/
+data/memory/
+data/outbox/
+data/traces/
+
+# not read by the service
+results/
+tests/
+*.gguf

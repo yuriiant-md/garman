@@ -37,6 +37,9 @@ class ToolCall(BaseModel):
     # tool, or a call abandoned at the turn's timeout
     attempts: int = Field(default=0, ge=0)
     latency_s: float = Field(ge=0)
+    # the injection rules the result fired (#53): the model got it opened by a note that it is
+    # data (guardrails/injection.py); `result` is what the tool gave, without the note
+    injection_signals: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _result_or_error(self) -> "ToolCall":
@@ -51,12 +54,22 @@ class TraceStep(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     step: int = Field(ge=1)
+    # the prompt's uncached part since #57 (the whole prompt before): add the cache_* fields
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     cost_usd: float = Field(ge=0)
     latency_s: float = Field(ge=0)  # the model call only; each tool call has its own
     text: str = ""  # what the model wrote in this step, if anything
     tool_calls: tuple[ToolCall, ...] = ()
+    # the models.yaml section that made the call: the run's own model or its fallback (#52);
+    # None in the traces written before #52, all made by the run's own model
+    model: str | None = None
+    # why this step went to the fallback: the failure of the model before it (#52); None when
+    # the step's model made it at the first try. The failed call's tokens are not in usage.
+    fallback_from: str | None = None
+    # the prompt cache (#57): input_tokens is only the uncached rest; 0 in older traces
+    cache_write_tokens: int = Field(default=0, ge=0)
+    cache_read_tokens: int = Field(default=0, ge=0)
 
 
 class PendingAction(BaseModel):
@@ -87,6 +100,22 @@ class SummaryCall(BaseModel):
     error: str | None = None  # the summary was not used: the dialogue stayed as it was
 
 
+class StageTimings(BaseModel):
+    """Where one request's time went (#54), in seconds; written by the service, not the CLI.
+
+    The stages overlap: a search runs inside a tool call, so tools_s holds search_s and
+    rerank_s, and search_s leaves out the rerank inside it. Parallel tool calls are summed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    search_s: float = Field(ge=0)  # the corpus search, its rerank left out
+    rerank_s: float = Field(ge=0)
+    model_s: float = Field(ge=0)  # the model calls of this request, the summary's too
+    tools_s: float = Field(ge=0)
+    guardrails_s: float = Field(ge=0)  # the question's, the tool results', the answer's check
+
+
 class Trace(BaseModel):
     """One request from the question to the stop, or to a question to the farmer."""
 
@@ -104,15 +133,36 @@ class Trace(BaseModel):
     answer: str | None  # on a stop by a limit: what the agent had so far, or None
     error: str | None = None  # what went wrong when stop_reason is error
     faults: tuple[FaultKind, ...] = ()  # injected by FAULTS for this run (faults.py)
+    model_faults: tuple[FaultKind, ...] = ()  # by MODEL_FAULTS, one per model of the chain
     awaiting: tuple[PendingAction, ...] = ()  # when stopped for a confirmation: what is asked
     paused_s: float = Field(default=0, ge=0)  # the farmer deciding; not in latency_s nor limits
     latency_s: float = Field(ge=0)  # the whole request so far, the pauses left out
     summary: SummaryCall | None = None  # the dialogue's summary made before this request
+    # what the thread had spent when this request took it up again (a yes or a no to
+    # `awaiting`); None for a new question, and in the traces written before it was kept
+    usage_before: Usage | None = None
+    # the id the service gave the HTTP request (#54): its X-Trace-Id and its log lines;
+    # None in the CLI's traces and in those written before
+    trace_id: str | None = None
+    stages: StageTimings | None = None  # the service's timings of the request (#54)
+
+    @property
+    def own_steps(self) -> tuple[TraceStep, ...]:
+        """The steps this line's request made: a continuation leaves out the thread's before."""
+        return self.steps if self.usage_before is None else self.steps[self.usage_before.steps :]
 
     @property
     def cost_usd(self) -> float:
-        """What the request cost: its model calls, and the summary made before it."""
+        """What the thread cost so far: its model calls, and the summary made before it."""
         return self.usage.cost_usd + (self.summary.cost_usd if self.summary else 0.0)
+
+    @property
+    def request_cost_usd(self) -> float:
+        """What this line's request alone cost: a continuation leaves out what the thread
+        spent before it, the summary too, as the request before it has paid that."""
+        if self.usage_before is None:
+            return self.cost_usd
+        return self.usage.cost_usd - self.usage_before.cost_usd
 
     @model_validator(mode="after")
     def _awaiting_only_when_stopped_for_it(self) -> "Trace":

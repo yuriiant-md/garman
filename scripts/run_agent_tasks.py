@@ -7,7 +7,7 @@
 The agent gets what the bot will give it: the MCP servers `contracts` and `calculators` started
 for the task's farmer (data/raw/farmers/, laid out by scripts/setup_farmers.py), search_corpus
 over the stage 2 index, save_reminder and the profile tools (runner.py). The model, the limits
-and the retries are those of configs/agent.yaml; the prompt is prompts/agent_v5.md with the
+and the retries are those of configs/agent.yaml; the prompt is prompts/agent_v6.md with the
 servers' instructions; a dialogue over its cap is summarized with prompts/summary_v1.md.
 The run goes to results/stage3/tasks/<start>/ (runner.py); about $0.005 a task on Haiku 5.5,
 $0.14 the set.
@@ -29,7 +29,12 @@ from scripts.chunk_rag import CHUNKS_PATH
 from scripts.index_rag import QDRANT_URL, STRUCTURAL_COLLECTION, reachable_client
 from src.agents.corpus_tool import search_corpus_tool
 from src.agents.limits import AGENT_CONFIG_PATH, AgentConfig, load_agent_config
-from src.agents.mcp_tools import McpConnection, garman_servers, system_prompt
+from src.agents.mcp_tools import (
+    AGENT_PROMPT_PATH,
+    McpConnection,
+    garman_servers,
+    system_prompt,
+)
 from src.agents.memory import SUMMARY_PROMPT_PATH, Summarizer
 from src.agents.model import AnthropicChatModel, ChatModel, anthropic_client
 from src.agents.runner import RESULTS_DIR, SUMMARY_NAME, RunnerSetup, run_tasks
@@ -48,7 +53,6 @@ from src.rag.search import Searcher, bge_reranker
 from src.servers.contracts_server import CONTRACTS_DIR_ENV, DEFAULT_CONTRACTS_DIR
 
 API_KEY = "ANTHROPIC_API_KEY"
-AGENT_PROMPT_PATH = Path("prompts/agent_v5.md")
 SETUP_ERRORS = (OSError, ValueError, KeyError, TypeError, yaml.YAMLError)
 
 

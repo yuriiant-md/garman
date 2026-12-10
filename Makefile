@@ -1,5 +1,5 @@
-# Commands of stage 1 (install … metrics), 2 (qdrant … ask) and 3 (farmers, agent, agent-demo);
-# see README.md.
+# Commands of stage 1 (install … metrics), 2 (qdrant … ask), 3 (farmers, agent, agent-demo) and
+# 4 (serve, up, api-key, test-redis, bench); see README.md.
 ENV_FILE := $(if $(wildcard .env),--env-file .env,)
 # Print each line at once even when the output goes through a pipe (`make run | tee run.log`).
 export PYTHONUNBUFFERED := 1
@@ -8,7 +8,8 @@ KEEP_AWAKE := $(if $(shell command -v caffeinate),caffeinate -i,)
 QDRANT_READY_URL := http://127.0.0.1:6333/readyz
 QDRANT_WAIT_TRIES := 30
 
-.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo
+.PHONY: install test run smoke metrics qdrant rag answers ask farmers agent agent-demo redis \
+	serve up api-key test-redis bench
 
 install:
 	uv sync
@@ -76,3 +77,45 @@ agent-demo: qdrant
 	uv run python -m scripts.setup_farmers --only $(DEMO_FARMER)
 	$(KEEP_AWAKE) uv run python -m scripts.index_rag
 	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.run_agent_tasks --ids $(DEMO_TASKS)
+
+# Stage 4: the agent as a service, http://127.0.0.1:8000/docs. Each question is paid, as in
+# make agent. On a stop, uvicorn finishes the open requests (up to GRACE_S) before the farmers'
+# MCP servers close.
+GRACE_S := 30
+REDIS_WAIT_TRIES := 30
+# Redis keeps what each API key asked and spent, and the answer cache.
+redis:
+	docker compose up -d redis
+	@for i in $$(seq $(REDIS_WAIT_TRIES)); do \
+		docker compose exec -T redis redis-cli ping >/dev/null 2>&1 && exit 0; sleep 1; \
+	done; echo "Redis is not ready" >&2; exit 1
+
+serve: qdrant redis farmers
+	$(KEEP_AWAKE) uv run python -m scripts.index_rag
+	uv run $(ENV_FILE) uvicorn src.api.app:app --timeout-graceful-shutdown $(GRACE_S)
+
+# Stage 4 in Docker, as a fresh clone runs it (compose.yaml): api + redis + qdrant, farmer_c
+# only, http://127.0.0.1:8000/docs. Needs .env with GARMAN_API_KEYS. The first start downloads
+# the models (2.7 GB) and builds the index.
+up:
+	docker compose up --build
+
+# The limits and the cache on the real Redis of make redis, as CI checks them.
+test-redis: redis
+	GARMAN_TEST_REDIS_URL=redis://127.0.0.1:6379/15 uv run pytest -q tests/test_redis_live.py
+
+# A new API key of the service: make api-key FARMER=farmer_c. Prints the key once and the line
+# of its hash for GARMAN_API_KEYS in .env; then restart the service.
+api-key:
+	@test -n "$(FARMER)" || { echo "usage: make api-key FARMER=farmer_c" >&2; exit 2; }
+	@uv run python -m scripts.make_api_key $(FARMER)
+
+# Stage 4, paid (about $0.35, 10 min): the service's benchmark (#56). It starts the service
+# itself with its own key and Redis database, asks the 22 questions of
+# configs/bench_questions.yaml over /ask/stream: once to the fresh service (cold), then RUNS
+# times; TTFT, end to end and the stages p50/p95/p99, the cost of 1000 requests, in
+# results/stage4/bench/<start>/. A cheap check: make bench RUNS=1 IDS=t01_contracts,t08_greeting
+RUNS := 3
+bench: qdrant redis farmers
+	$(KEEP_AWAKE) uv run python -m scripts.index_rag
+	$(KEEP_AWAKE) uv run $(ENV_FILE) python -m scripts.bench --runs $(RUNS) $(if $(IDS),--ids $(IDS),)

@@ -64,6 +64,12 @@ CODE_PATTERNS = (
             r"[\s.\-/]?\d{3}[\s.\-/]?\d{2}[\s.\-/]?\d{2}(?!\d)"
         ),
     ),
+    (  # "+380 50 123 45 67", "+380(50)123-45-67": the 0 of the code joined to 38 (#53)
+        "ТЕЛЕФОН",
+        re.compile(
+            r"\+380[\s-]?(?:\(\d{2}\)|\d{2})[\s.\-/]?\d{3}[\s.\-/]?\d{2}[\s.\-/]?\d{2}(?!\d)"
+        ),
+    ),
     ("ІПН", re.compile(r"(?<!\d)\d{12}(?!\d)")),
     ("РНОКПП", re.compile(r"(?<!\d)(?<!№)(?<!№ )[1-9]\d{9}(?!\d)")),  # "№ 2024100012" is a contract
 )
@@ -222,6 +228,19 @@ def mask_pii(
     return text, found
 
 
+CONTACT_KINDS = frozenset({"EMAIL", "IBAN", "РАХУНОК", "ТЕЛЕФОН"})
+
+
+def mask_contacts(text: str) -> str:
+    """Only e-mails, IBANs, accounts and phones (#53): for a text with money in it, such as an
+    answer, where a sum without spaces has the shape of a РНОКПП or an ІПН."""
+    found: Found = []
+    for kind, pattern in CODE_PATTERNS:  # in their order: an IBAN before the phones in it
+        if kind in CONTACT_KINDS:
+            text = _replace(pattern, text, kind, found)
+    return text
+
+
 def _mask_listed(text: str, values: tuple[str, ...], kind: str, found: Found) -> str:
     """Reviewer-listed strings, matched even when the PDF broke them across lines."""
     for value in values:
@@ -360,7 +379,6 @@ def read_reviewer_list(path: Path) -> tuple[str, ...]:
         return ()
     lines = (line.strip() for line in path.read_text().splitlines())
     return tuple(line for line in lines if line and not line.startswith("#"))
-
 
 
 def mask_parts(

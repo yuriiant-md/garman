@@ -9,11 +9,12 @@ import pytest
 from anthropic.types import MessageParam, ToolParam
 
 from src.agents.conversation import Memory, ask, confirm, farmer_text, record_feedback
+from src.agents.events import AgentEvent, StepEvent, TokenEvent
 from src.agents.feedback import FeedbackStore, Rating
 from src.agents.graph import PARTIAL_HEADERS, Agent
 from src.agents.limits import FeedbackConfig, Limits, MemoryConfig, StopReason
 from src.agents.memory import Dialogue, Summarizer
-from src.agents.model import ModelTurn
+from src.agents.model import ModelTurn, TextSink
 from src.agents.profile import FactKey, ProfileStore
 from src.agents.profile_tool import profile_tools
 from src.documents.masking import FarmerIdentity
@@ -140,6 +141,25 @@ async def test_a_dialogue_over_the_cap_is_summarized_before_the_question(
     assert trace.summary is not None and trace.summary.folded_turns == 1
     assert after.summary == "Фермер питав про пеню own_001: 0,1 % за день."
     assert [t.question for t in after.turns] == ["А строк?", "Ок?"]
+
+
+async def test_a_watched_question_tells_the_answer_but_not_the_summary(
+    profile: ProfileStore,
+) -> None:
+    summary_model = FakeModel(turn("Фермер питав про пеню."))
+    long = Dialogue().with_turn("Яка пеня? " + "п" * 200, "0,1 % за день. " + "в" * 200)
+    events: list[AgentEvent] = []
+
+    await ask(
+        make_agent(FakeModel(turn("Так.")), profile),
+        make_memory(profile, summary_model, cap=100),
+        long.with_turn("А строк?", "5 днів."),
+        "Ок?",
+        on_event=events.append,
+    )
+
+    assert "".join(e.text for e in events if isinstance(e, TokenEvent)) == "Так."
+    assert events[-1] == StepEvent(step=1)
 
 
 async def test_a_partial_answer_enters_the_dialogue_without_the_tool_results(
@@ -279,7 +299,12 @@ class ReadsCorrections:
         self.systems: list[str] = []
 
     async def call(
-        self, *, system: str, messages: Sequence[MessageParam], tools: Sequence[ToolParam]
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
     ) -> ModelTurn:
         self.systems.append(system)
         corrected = "# Farmer corrections" in system and "без ПДВ" in system

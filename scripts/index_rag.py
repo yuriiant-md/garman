@@ -36,7 +36,7 @@ from src.rag.embedding import Embedder, bge_m3
 from src.rag.index import build_index, index_stamp, stale_reason
 from src.rag.sources import load_sources
 
-QDRANT_URL = "http://127.0.0.1:6333"  # docker-compose.yml; QDRANT_URL in the environment wins
+QDRANT_URL = "http://127.0.0.1:6333"  # compose.yaml; QDRANT_URL in the environment wins
 STRUCTURAL_COLLECTION = "chunks"
 FIXED_COLLECTION = "chunks_fixed"
 RECHUNK = "rechunk first: uv run python -m scripts.chunk_rag"

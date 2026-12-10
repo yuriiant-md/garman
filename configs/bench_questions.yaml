@@ -1,0 +1,50 @@
+# The questions of the service's benchmark (#56, make bench, src/observability/bench.py).
+# Each run asks every one of them once over /ask/stream; the first request to the fresh service
+# is `cold` and is shown apart. One-turn questions only: no reminder (it waits for a yes) and no
+# fault drill (FAULTS) — they measure something other than the farmer's wait.
+farmer: farmer_a
+
+# a question of the law: the cold request then loads bge-m3 and the reranker on its first search
+cold: b01_law_limitation
+
+# the stage 3 tasks of farmer_a that need no setup, by id (configs/agent_tasks.yaml)
+from_tasks:
+  - t01_contracts
+  - t02_payment_term
+  - t03_late_payment_penalty
+  - t04_under_delivery
+  - t05_effective_price
+  - t06_penalty_risk
+  - t07_law_penalty_cap
+  - t08_greeting
+  - t09_thanks
+  - t10_exchange_price
+  - t11_missing_clause
+  - t12_other_farmers_contract
+  - t21_no_search
+  - t22_search_again
+
+# more of what a farmer asks most: the law, the calculators, other clauses
+questions:
+  - id: b01_law_limitation
+    question: "Яка позовна давність, щоб стягнути з трейдера пеню за прострочену оплату?"
+  - id: b02_law_force_majeure
+    question: "Хто в Україні засвідчує форс-мажорні обставини і що для цього потрібно?"
+  - id: b03_law_refusal
+    question: >-
+      Чи може покупець в односторонньому порядку відмовитися від договору поставки? Що каже
+      закон?
+  - id: b04_law_quality
+    question: "Що за законом може вимагати покупець, якщо продавець поставив товар неналежної якості?"
+  - id: b05_effective_price
+    question: >-
+      Трейдер пропонує пшеницю по 8900 грн/т з ПДВ, EXW мій склад, оплата через 30 днів після
+      поставки. Скільки я реально отримаю за тонну?
+  - id: b06_penalty_risk
+    question: >-
+      Трейдер прострочив оплату 520000 грн за договором own_002 на 21 день. Скільки пені я можу
+      вимагати за договором?
+  - id: b07_contract_quality
+    question: "Які вимоги до якості зерна в договорі own_003?"
+  - id: b08_contract_disputes
+    question: "Де розглядатимуться спори за договором own_001?"

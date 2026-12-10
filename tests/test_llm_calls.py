@@ -176,10 +176,13 @@ def test_an_error_not_of_the_sdk_passes_through_as_it_is() -> None:
             CallKind.RESPONSE,
             False,
         ),
+        # a stream's body broken mid-read: the transport's error, which the SDK does not wrap (#77)
+        (httpx2.ReadTimeout("read timed out", request=REQUEST), CallKind.TIMEOUT, True),
+        (httpx2.RemoteProtocolError("peer closed", request=REQUEST), CallKind.CONNECTION, True),
     ],
 )
 def test_an_sdk_error_becomes_ours_with_its_kind_and_whether_to_tell_the_farmer(
-    error: anthropic.APIError, kind: CallKind, transient: bool
+    error: anthropic.APIError | httpx2.TransportError, kind: CallKind, transient: bool
 ) -> None:
     ours = translate(error)
 

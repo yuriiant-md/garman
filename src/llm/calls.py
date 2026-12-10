@@ -19,7 +19,10 @@ Errors (review of 12.11, G-005 and G-011):
   it whether the farmer can be told (transient) or it is a bug to raise;
 - an error event in the middle of a stream (the API overloaded after it took the request) comes
   from the SDK with the response's status, a 200: `translate` gives it the status its error type
-  stands for (overloaded_error → 529), so it is transient as the same error before the stream (#52).
+  stands for (overloaded_error → 529), so it is transient as the same error before the stream (#52);
+- a connection that breaks while a stream's body is read raises the transport's own error
+  (httpx2), which the SDK's stream does not wrap: `translate` takes it too, as a lost
+  connection or a timeout, so the agent falls back as it does before the stream (#77).
 
 Four copies of this loop live on in stages 1 and 2 (anthropic_extractor.py,
 openrouter_extractor.py, answerer.py, judge.py): the report numbers rest on them, so they move
@@ -33,6 +36,7 @@ from enum import StrEnum
 from typing import Protocol
 
 import anthropic
+import httpx2
 from anthropic.types import MessageParam
 
 from src.extraction.retry import is_retryable
@@ -100,11 +104,11 @@ class ModelCallError(Exception):
         return self.kind is not CallKind.RESPONSE
 
 
-def translate(error: anthropic.APIError) -> ModelCallError:
-    """The SDK's error in our terms; the SDK's own class stays behind, as the cause."""
-    if isinstance(error, anthropic.APITimeoutError):  # before its parent, APIConnectionError
+def translate(error: anthropic.APIError | httpx2.TransportError) -> ModelCallError:
+    """The SDK's or the transport's error in our terms; its own class stays behind, as the cause."""
+    if isinstance(error, anthropic.APITimeoutError | httpx2.TimeoutException):
         return ModelCallError(CallKind.TIMEOUT, str(error))
-    if isinstance(error, anthropic.APIConnectionError):
+    if isinstance(error, anthropic.APIConnectionError | httpx2.TransportError):
         return ModelCallError(CallKind.CONNECTION, str(error))
     if isinstance(error, anthropic.APIStatusError):
         status_code = error.status_code

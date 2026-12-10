@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import NotRequired, Protocol, TypedDict, cast
 
 import anthropic
+import httpx2
 from anthropic.types import (
     CacheControlEphemeralParam,
     ContentBlockParam,
@@ -234,7 +235,8 @@ class AnthropicChatModel:
                 response = await self.client.messages.create(**request)
             else:
                 response = await self._streamed(request, on_text)
-        except anthropic.APIError as error:
+        # a stream's body broken mid-read is the transport's error: the SDK does not wrap it
+        except (anthropic.APIError, httpx2.TransportError) as error:
             raise translate(error) from error
         return _turn(response, latency_s=time.perf_counter() - started)
 

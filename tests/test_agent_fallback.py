@@ -1,10 +1,13 @@
 """The fallback model (#52): the main model down, the next one in the chain answers; all down,
 the run stops as unavailable. No API call: scripted models only."""
 
-from collections.abc import Sequence
+import json
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import anthropic
+import httpx2
 import pytest
 from anthropic.types import MessageParam, ToolParam
 
@@ -13,6 +16,7 @@ from src.agents.faults import NO_FAULTS, FaultKind, FaultPlan
 from src.agents.graph import Agent
 from src.agents.limits import Limits, StopReason
 from src.agents.model import (
+    AnthropicChatModel,
     ChatModel,
     MalformedReply,
     ModelChoice,
@@ -23,6 +27,7 @@ from src.agents.model import (
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import ReminderStore
 from src.agents.tools import AgentTool
+from src.extraction.anthropic_extractor import AnthropicConfig
 from src.llm.calls import CallKind, ModelCallError
 from src.servers.contract_access import ContractShelf
 from tests.agent_fixtures import Clock, FakeModel, ask, turn
@@ -114,6 +119,56 @@ async def test_a_fallback_step_pays_its_cached_tokens_at_its_own_prices() -> Non
     assert (step.cache_write_tokens, step.cache_read_tokens) == (1000, 2000)
     # (100 * 10 + 20 * 50 + 1000 * 10 * 1.25 + 2000 * 10 * 0.1) / 1M
     assert step.cost_usd == pytest.approx(0.0165)
+
+
+def sse(event: str, data: object) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+class BrokenBody(httpx2.AsyncByteStream):
+    """A stream the API started to send, then a connection lost under it."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        message = {
+            "id": "m1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        }
+        yield sse("message_start", {"type": "message_start", "message": message})
+        start = {"type": "content_block_start", "index": 0}
+        yield sse("content_block_start", start | {"content_block": {"type": "text", "text": ""}})
+        delta = {"type": "content_block_delta", "index": 0}
+        text = {"type": "text_delta", "text": "Шукаю "}
+        yield sse("content_block_delta", delta | {"delta": text})
+        raise httpx2.RemoteProtocolError("peer closed connection without sending complete message")
+
+
+async def test_the_fallback_answers_when_the_main_models_stream_breaks_mid_way() -> None:
+    # the real SDK on a transport that breaks after some text: its error is the transport's,
+    # not the SDK's, and must still count as the model down (#77)
+    def broken(request: httpx2.Request) -> httpx2.Response:
+        headers = {"content-type": "text/event-stream"}
+        return httpx2.Response(200, headers=headers, stream=BrokenBody())
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(broken))
+    config = AnthropicConfig(model="claude-haiku-5-5", timeout_s=5, max_retries=0, max_tokens=100)
+    async with anthropic.AsyncAnthropic(api_key="test", max_retries=0, http_client=http) as client:
+        main = AnthropicChatModel(config, client=client)
+        fallback = FakeModel(turn("Через 5 днів."))
+        events: list[AgentEvent] = []
+
+        agent = with_fallback(main, fallback)
+        trace = await agent.run("Коли мені заплатять?", on_event=events.append)
+
+    assert trace.stop_reason == StopReason.ANSWERED
+    assert trace.answer == "Через 5 днів."
+    assert [step.model for step in trace.steps] == ["haiku-4.5"]
+    assert FallbackEvent(step=1, model="haiku-4.5") in events
 
 
 async def test_each_step_names_the_model_that_made_it() -> None:

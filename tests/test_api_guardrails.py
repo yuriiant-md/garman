@@ -5,13 +5,16 @@ stage 3 limits at work. A fake model and fakeredis, no network."""
 import dataclasses
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 import fakeredis
 import httpx
 import pytest
+from anthropic.types import MessageParam, ToolParam
 
 from src.agents.limits import StopReason
+from src.agents.model import ModelTurn, TextSink
 from src.agents.reminder_tool import save_reminder_tool
 from src.agents.reminders import ReminderStore
 from src.agents.tools import AgentTool
@@ -301,6 +304,70 @@ async def test_a_stream_stops_a_copy_of_the_prompt_and_ends_with_the_notice(
     assert LONG_SYSTEM not in shown  # the tokens stop once the copy is plain
     assert done["answer"] == WITHDRAWN_ANSWER
     assert done["withdrawn"] is True
+
+
+class ChunkedModel:
+    """Writes its answer in the chunks given, as a stream cuts it; asks for no tool."""
+
+    def __init__(self, *chunks: str) -> None:
+        self.chunks = chunks
+
+    async def call(
+        self,
+        *,
+        system: str,
+        messages: Sequence[MessageParam],
+        tools: Sequence[ToolParam],
+        on_text: TextSink | None = None,
+    ) -> ModelTurn:
+        if on_text is not None:
+            for chunk in self.chunks:
+                on_text(chunk)
+        return turn("".join(self.chunks))
+
+
+CONTACT_QUESTION = {"question": "Як зв'язатися з трейдером?"}
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # a phone and an e-mail each cut between two chunks
+        ("Телефон трейдера +380 50 123", " 45 67. Пишіть на petrenko@example.", "com щодня."),
+        # an IBAN cut in two; the run ends inside the last sentence
+        (f"Рахунок {IBAN[:10]}", f"{IBAN[10:]}, телефон {PHONE}"),
+        # a short phone after its cue, the cue's dot no end; a new line inside a phone
+        ("Тел. 2-31-", "98, 2-16-98 тут. Телефон +380\n", "50 123 45 67. Далі."),
+    ],
+)
+async def test_a_stream_masks_the_contacts_before_it_sends_them(
+    tmp_path: Path, chunks: tuple[str, ...]
+) -> None:
+    desk = make_desk(ChunkedModel(*chunks), tmp_path)
+    async with serve(desk, fakeredis.FakeAsyncRedis()) as client:
+        reply = await client.post("/ask/stream", json=CONTACT_QUESTION)
+    told = events(reply.text)
+    shown = "".join(str(data["text"]) for event, data in told if event == "token")
+    for part in ("+380 50 123", "45 67", "petrenko@", IBAN[:10], IBAN[10:], "2-31-", "2-16-98"):
+        assert part not in reply.text  # not in a token, nor in the done event
+    assert "[ТЕЛЕФОН]" in shown
+
+
+@pytest.mark.parametrize("path", ["/ask", "/ask/stream"])
+async def test_the_trace_keeps_the_answer_and_the_steps_masked(tmp_path: Path, path: str) -> None:
+    model = FakeModel(
+        turn(f"Шукаю телефон {PHONE} у договорі.", tool_request(query="телефон")),
+        turn(f"Телефон трейдера {PHONE}, пошта {EMAIL}."),
+    )
+    trace_file = tmp_path / "traces.jsonl"
+    async with serve(make_desk(model, tmp_path), fakeredis.FakeAsyncRedis(), trace_file) as client:
+        reply = await client.post(path, json=CONTACT_QUESTION)
+    assert reply.status_code == 200
+    traced = trace_file.read_text(encoding="utf-8")
+    assert PHONE not in traced
+    assert EMAIL not in traced
+    assert traced.count("[ТЕЛЕФОН]") == 3  # the two steps' text, and the answer
+    assert "[EMAIL]" in traced
 
 
 # --- the stage 3 limits through the API

@@ -10,6 +10,7 @@ Each test writes only keys with its own random id and deletes them after, so eve
 keeps its data; no FLUSHDB.
 """
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -20,7 +21,14 @@ from redis.asyncio import Redis
 
 from src.api.cache import keep, read_cached
 from src.api.config import RateLimit
-from src.api.limits import DAY_EXPIRY_MARGIN_S, charge, over_budget, over_rate, until_midnight
+from src.api.limits import (
+    DAY_EXPIRY_MARGIN_S,
+    charge,
+    hold,
+    over_budget,
+    over_rate,
+    until_midnight,
+)
 from tests.test_api_cache import MASKED, a_trace
 
 REDIS_URL = os.environ.get("GARMAN_TEST_REDIS_URL", "")
@@ -85,6 +93,19 @@ async def test_a_spent_budget_waits_until_midnight(redis: Redis, key_id: str) ->
     await charge(redis, key_id, 1.0, NOW)
 
     assert await over_budget(redis, key_id, 1.0, NOW) == 3585  # 23:00:15 to 00:00
+
+
+async def test_holds_at_once_near_the_budget_let_only_one_run_through(
+    redis: Redis, key_id: str
+) -> None:
+    # each on its own connection of the pool: the server, not the client, puts them in order
+    await charge(redis, key_id, 0.95, NOW)
+
+    waits = await asyncio.gather(*(hold(redis, key_id, 0.12, 1.0, NOW) for _ in range(10)))
+
+    assert waits.count(None) == 1
+    [name] = [name async for name in redis.scan_iter(match=f"budget:{key_id}:*")]
+    assert float(await redis.get(name)) == pytest.approx(1.07)
 
 
 async def test_a_kept_answer_is_read_back_and_expires(redis: Redis, key_id: str) -> None:

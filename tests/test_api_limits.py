@@ -1,5 +1,6 @@
 """What one API key may ask (#50): requests per window and dollars per day, counted in Redis."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -9,7 +10,7 @@ import pytest
 
 from src.agents.limits import Waiting
 from src.api.config import RateLimit, ServiceConfig, load_service_config
-from src.api.limits import charge, over_budget, over_rate, until_midnight
+from src.api.limits import charge, hold, over_budget, over_rate, spent_today, until_midnight
 
 LIMIT = RateLimit(requests=10, window_s=60)
 BUDGET_USD = 1.0
@@ -110,6 +111,52 @@ async def test_a_negative_amount_gives_back_what_was_held(
 
     [name] = await redis.keys("budget:*")
     assert float(await redis.get(name)) == pytest.approx(0.0034)
+
+
+# --- a run's hold: checked and held at once (#69)
+
+
+async def test_a_hold_within_the_budget_is_kept(redis: fakeredis.FakeAsyncRedis) -> None:
+    await charge(redis, "key", 0.4, NOW)
+
+    assert await hold(redis, "key", 0.12, BUDGET_USD, NOW) is None
+    assert await spent_today(redis, "key", NOW) == pytest.approx(0.52)
+
+
+async def test_a_hold_on_a_spent_budget_is_refused_and_leaves_nothing(
+    redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    await charge(redis, "key", 1.0, NOW)
+
+    assert await hold(redis, "key", 0.12, BUDGET_USD, NOW) == 3585  # 59 min 45 s
+    assert await spent_today(redis, "key", NOW) == pytest.approx(1.0)
+
+
+async def test_the_last_hold_under_the_budget_may_end_past_it(
+    redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    await charge(redis, "key", 0.95, NOW)
+
+    assert await hold(redis, "key", 0.12, BUDGET_USD, NOW) is None
+    assert await spent_today(redis, "key", NOW) == pytest.approx(1.07)
+
+
+async def test_holds_at_once_near_the_budget_let_only_one_run_through(
+    redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    await charge(redis, "key", 0.95, NOW)
+
+    waits = await asyncio.gather(*(hold(redis, "key", 0.12, BUDGET_USD, NOW) for _ in range(10)))
+
+    assert waits.count(None) == 1
+    assert await spent_today(redis, "key", NOW) == pytest.approx(1.07)
+
+
+async def test_a_hold_gives_the_days_counter_its_expiry(redis: fakeredis.FakeAsyncRedis) -> None:
+    await hold(redis, "key", 0.12, BUDGET_USD, NOW)
+
+    [name] = await redis.keys("budget:*")
+    assert until_midnight(NOW) < await redis.ttl(name) <= until_midnight(NOW) + 3600
 
 
 def test_the_day_is_the_utc_day_whatever_the_clock_zone() -> None:

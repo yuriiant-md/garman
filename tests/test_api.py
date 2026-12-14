@@ -3,7 +3,7 @@ no network."""
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +16,7 @@ import httpx
 import pytest
 from anthropic.types import MessageParam, ToolParam
 from fastapi import FastAPI
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from src.agents.conversation import Memory
 from src.agents.events import EventSink, TokenEvent
@@ -32,7 +33,7 @@ from src.agents.trace import Trace
 from src.api.app import create_app
 from src.api.config import RateLimit, ServiceConfig
 from src.api.keys import key_hash, parse_keys
-from src.api.limits import until_midnight
+from src.api.limits import charge, until_midnight
 from src.api.schemas import MAX_QUESTION_CHARS, ErrorOut
 from src.api.service import (
     FarmerDesk,
@@ -85,6 +86,7 @@ def make_desk(
     tools: Sequence[AgentTool] = (),
     prompt_version: str = "v1",
     fallback: ChatModel | None = None,
+    fallback_max_cost_usd: float | None = None,
 ) -> FarmerDesk:
     path = tmp_path / "profile.sqlite"
     profile = ProfileStore(path, farmer, MEMORY.fact_ttl_days)
@@ -108,7 +110,9 @@ def make_desk(
         model_name="haiku-5.5",
         prompt_version=prompt_version,
         clock=Clock(),
-        fallbacks=() if fallback is None else (ModelChoice("haiku-4.5", fallback, PRICES),),
+        fallbacks=()
+        if fallback is None
+        else (ModelChoice("haiku-4.5", fallback, PRICES, max_cost_usd=fallback_max_cost_usd),),
     )
     contracts = tmp_path / "contracts" / farmer
     return FarmerDesk(agent=agent, memory=memory, identity=IDENTITY, contracts=contracts)
@@ -564,8 +568,120 @@ async def test_a_refused_confirmation_gives_its_hold_back(tmp_path: Path) -> Non
         reply = await c.post("/confirm", json={"thread_id": "a" * 32, "approved": True})
 
     assert reply.status_code == 409
-    spent = [float(await redis.get(day)) for day in await redis.keys("budget:*")]
-    assert sum(spent) == pytest.approx(0)
+    assert await spent_of_the_day(redis) == pytest.approx(0)
+
+
+# --- the hold: the budget checked and held at once (#69)
+
+
+async def spent_of_the_day(redis: fakeredis.FakeAsyncRedis) -> float:
+    return sum([float(await redis.get(day)) for day in await redis.keys("budget:*")])
+
+
+@pytest.fixture
+def door_read_too_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The door (_admit) read the day's counter before another run's hold came: it lets the
+    request in, and only the run's own hold can stop it."""
+
+    async def within_the_budget(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr("src.api.app.over_budget", within_the_budget)
+
+
+async def test_runs_at_once_near_the_budget_let_only_one_through(tmp_path: Path) -> None:
+    redis = fakeredis.FakeAsyncRedis()
+    await charge(redis, key_hash(KEY_A), 0.95, CLOCK_AT)  # each run holds 1.0 (LIMITS)
+    model = FakeModel(turn(TAGGED))
+    async with serve(("farmer_a", make_desk(model, tmp_path)), redis=redis) as client:
+        replies = await asyncio.gather(
+            *(client.post("/ask", json={"question": f"Питання {n}"}) for n in range(5))
+        )
+
+    codes = sorted(reply.status_code for reply in replies)
+    assert codes == [200, 429, 429, 429, 429]
+    assert len(model.requests) == 1
+
+
+async def test_a_run_in_flight_holds_its_dearest_model_and_cut_short_keeps_the_main_ones(
+    tmp_path: Path,
+) -> None:
+    # the fallback may take over mid-run: its own limit is the run's most cost; a farmer gone
+    # keeps the main model's, so a few lost connections do not spend the day
+    redis = fakeredis.FakeAsyncRedis()
+    desk = make_desk(StallingModel(), tmp_path, fallback=StallingModel(), fallback_max_cost_usd=3.0)
+    app = create_app()
+    app.state.service = make_service(("farmer_a", desk), redis=redis)
+    in_flight: list[float] = []
+
+    async def read_the_day() -> None:
+        in_flight.append(await spent_of_the_day(redis))
+
+    await leave_after_the_first_token(app, at_first_token=read_the_day)
+
+    assert in_flight == [pytest.approx(3.0)]
+    assert await spent_of_the_day(redis) == pytest.approx(LIMITS.max_cost_usd)
+
+
+async def test_a_hold_that_finds_the_budget_spent_is_a_429_and_calls_no_model(
+    tmp_path: Path, door_read_too_early: None
+) -> None:
+    redis = fakeredis.FakeAsyncRedis()
+    await charge(redis, key_hash(KEY_A), CONFIG.daily_budget_usd, CLOCK_AT)
+    model = FakeModel(turn(TAGGED))
+    async with serve(("farmer_a", make_desk(model, tmp_path)), redis=redis) as client:
+        reply = await client.post("/ask", json=QUESTION)
+
+    assert reply.status_code == 429
+    assert reply.headers["Retry-After"] == str(until_midnight(CLOCK_AT))
+    assert model.requests == []
+    assert await spent_of_the_day(redis) == pytest.approx(CONFIG.daily_budget_usd)
+
+
+async def test_a_stream_whose_hold_finds_the_budget_spent_ends_with_an_error_to_wait(
+    tmp_path: Path, door_read_too_early: None
+) -> None:
+    # the stream's 200 is sent before the run: the wait comes in its error event
+    redis = fakeredis.FakeAsyncRedis()
+    await charge(redis, key_hash(KEY_A), CONFIG.daily_budget_usd, CLOCK_AT)
+    model = FakeModel(turn(TAGGED))
+    async with serve(("farmer_a", make_desk(model, tmp_path)), redis=redis) as client:
+        reply = await client.post("/ask/stream", json=QUESTION)
+
+    [(kind, data)] = events(reply.text)
+    assert kind == "error"
+    assert data["retry_after_s"] == until_midnight(CLOCK_AT)
+    assert model.requests == []
+
+
+async def test_a_hold_redis_cannot_take_is_a_503_and_calls_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def redis_gone(*_: object) -> None:
+        raise RedisConnectionError("connection refused")
+
+    monkeypatch.setattr("src.api.app.hold", redis_gone)
+    model = FakeModel(turn(TAGGED))
+    async with serve(("farmer_a", make_desk(model, tmp_path))) as client:
+        reply = await client.post("/ask", json=QUESTION)
+
+    assert reply.status_code == 503
+    assert "Retry-After" in reply.headers
+    assert model.requests == []
+
+
+async def test_a_run_that_raises_keeps_the_main_models_hold(tmp_path: Path) -> None:
+    # what it paid the model before it broke is not known: the main model's most cost stays
+    redis = fakeredis.FakeAsyncRedis()
+    error = ModelCallError(CallKind.STATUS, "invalid x-api-key", 401)
+    desk = make_desk(
+        FakeModel(error), tmp_path, fallback=FakeModel(turn(TAGGED)), fallback_max_cost_usd=3.0
+    )
+    async with serve(("farmer_a", desk), redis=redis) as client:
+        reply = await client.post("/ask", json=QUESTION)
+
+    assert reply.status_code == 500
+    assert await spent_of_the_day(redis) == pytest.approx(LIMITS.max_cost_usd)
 
 
 async def test_a_broken_service_is_a_500_with_a_message_for_the_farmer(tmp_path: Path) -> None:
@@ -647,8 +763,11 @@ async def test_a_farmer_gone_mid_stream_cancels_the_model_call(tmp_path: Path) -
     assert model.cancelled.is_set()
 
 
-async def leave_after_the_first_token(app: FastAPI) -> bool:
-    """Ask on the stream, then close the connection at the first token; True if one came."""
+async def leave_after_the_first_token(
+    app: FastAPI, at_first_token: Callable[[], Awaitable[None]] | None = None
+) -> bool:
+    """Ask on the stream, then close the connection at the first token; True if one came.
+    `at_first_token` runs while the run is still in flight, before the farmer leaves."""
     first_token = asyncio.Event()
     incoming: list[dict[str, object]] = [
         {"type": "http.request", "body": json.dumps(QUESTION).encode()}
@@ -662,6 +781,8 @@ async def leave_after_the_first_token(app: FastAPI) -> bool:
 
     async def send(message: dict[str, object]) -> None:
         if b"event: token" in message.get("body", b""):  # type: ignore[operator]
+            if at_first_token is not None and not first_token.is_set():
+                await at_first_token()
             first_token.set()
 
     async with asyncio.timeout(5):

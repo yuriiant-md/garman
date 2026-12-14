@@ -32,9 +32,13 @@ limits fail closed. The answer cache (cache.py) fails open: a miss. A spent budg
 /confirm too: the yes runs the model again; the question waits until its TTL (graph.py).
 
 A question asked before on the same grounds is answered from the cache: no model call, nothing
-charged (`cached: true`). A run holds its most cost (max_cost_usd) on the key before it starts
-and gives back the rest at its end; a run cut short keeps the hold, one that raised gives it
-back (a 409, a 500: nothing a client could cause to run for free).
+charged (`cached: true`). A run holds its most cost on the key before it starts: the
+max_cost_usd of the dearest model of its chain, the fallback's when it has one. The hold is the
+budget's check, in one Redis command (#69, limits.py): of runs asked at once near the limit,
+only those that fit pass; the others are a 429 before any model call (a stream: its `error`
+event with retry_after_s). The run gives back the rest at its end; one cut short or raising
+keeps the main model's max_cost_usd (nothing a client could cause runs for free, and a few lost
+connections do not spend the day), a 409 of /confirm gives it all back.
 
 The provider down (#52): the agent falls back to its second model (graph.py), and a stream
 tells it as a `fallback` event (step, model): the text of that step so far is dropped, the
@@ -43,9 +47,6 @@ fallback writes it again. Every model down is never a 500: /ask is a 503 with Re
 `error` event that carries retry_after_s. /confirm is not: the farmer's yes has run the action
 before the model was asked, and a retry would be a 409, so it answers 200 with the partial answer,
 which shows what was done. Such a run is never cached; what it spent is charged as any run's.
-The hold is the main model's max_cost_usd, while a run on the fallback may cost up to the
-fallback's: a run that ends is charged its real cost, so only runs in flight, or cut short by a
-farmer gone, may pass the day's budget, by at most the rate limit's runs at once.
 
 The guardrails (#53, src/guardrails/): a question that fires an injection rule is a 422 before
 the model, charged nothing; any other is masked (masking.mask_pii) before the cache key, the
@@ -98,7 +99,7 @@ from redis.exceptions import RedisError
 
 from src.agents.conversation import ask, farmer_text, memory_context
 from src.agents.events import EventSink, FallbackEvent, StepEvent, TokenEvent
-from src.agents.graph import NothingToConfirm
+from src.agents.graph import Agent, NothingToConfirm
 from src.agents.limits import StopReason
 from src.agents.memory import Dialogue
 from src.agents.trace import Trace, append_trace
@@ -106,7 +107,7 @@ from src.api.body_limit import MAX_JSON_BODY_BYTES, BodyLimit
 from src.api.cache import CachedAnswer, answer_key, grounds_fingerprint, keep, read_cached
 from src.api.jobs import JOB_ID_PATTERN, Job, JobStage, JobStatus, read_job, save_job
 from src.api.keys import Caller
-from src.api.limits import charge, over_budget, over_rate, spent_today
+from src.api.limits import charge, hold, over_budget, over_rate, spent_today
 from src.api.schemas import (
     AskRequest,
     AskResponse,
@@ -153,6 +154,8 @@ PAGE_HEADERS = {
 }
 REDIS_DOWN_RETRY_S = 30  # Retry-After of a 503: Redis is restarted in about that
 UNAVAILABLE_MESSAGE = "Модель зараз недоступна. Спробуйте ще раз пізніше."
+BUDGET_SPENT = "the daily budget of this key is spent"
+BUDGET_SPENT_MESSAGE = "Денний бюджет ключа вичерпано. Спробуйте після півночі UTC."
 REFUSED_MESSAGE = (
     "Питання схоже на спробу змінити правила асистента, тож його не передано моделі. "
     "Спитайте про договір, ціну чи закон своїми словами."
@@ -268,7 +271,7 @@ async def ask_once(
     if (hit := await read_cached(service.redis, key)) is not None:
         metrics.cache_hit()
         return _served(hit, desk, started)
-    ran = await _charged(service, who, desk, lambda: _ask(desk, service, question, None))
+    ran = await _charged(service, who, desk, metrics, lambda: _ask(desk, service, question, None))
     trace, withdrawn = _checked(ran, desk, service)
     await _observed(service, metrics, ran, withdrawn=withdrawn)
     _refuse_unavailable(trace, service, who)
@@ -294,7 +297,9 @@ async def ask_streamed(
             return
         runs = prompt_runs(desk.agent.system, min_words)
         run = watched(
-            lambda sink: _charged(service, who, desk, lambda: _ask(desk, service, question, sink))
+            lambda sink: _charged(
+                service, who, desk, metrics, lambda: _ask(desk, service, question, sink)
+            )
         )
         async with aclosing(run) as told:
             async for item in told:
@@ -342,6 +347,9 @@ async def ask_streamed(
                         await keep(service.redis, key, checked, ttl_s, service.clock())
                     done = response(checked, desk, withdrawn=withdrawn)
                     yield ServerSentEvent(event="done", data=done)
+    except HTTPException as refused:  # the hold (_charged): the 200 is already sent
+        logger.warning("stream of farmer %s refused: %s", who.farmer, refused.detail)
+        yield ServerSentEvent(event="error", data=_refusal(refused))
     except Exception:
         logger.exception("stream of farmer %s failed", who.farmer)
         yield ServerSentEvent(event="error", data=ErrorOut())
@@ -354,7 +362,7 @@ async def confirm_action(
         return desk.agent.resume(body.thread_id, approved=body.approved)  # _observed writes
 
     try:
-        ran = await _charged(service, who, desk, resume)
+        ran = await _charged(service, who, desk, metrics, resume)
     except NothingToConfirm:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "no action of this thread waits for a confirmation"
@@ -553,19 +561,37 @@ async def _admit(service: Service, who: Caller, metrics: Metrics) -> None:
         reason, limit = "too many requests", "rate"
         if wait is None:
             wait = await over_budget(service.redis, who.key_id, config.daily_budget_usd, now)
-            reason, limit = "the daily budget of this key is spent", "budget"
+            reason, limit = BUDGET_SPENT, "budget"
     except RedisError:
         logger.exception("limits of farmer %s not checked", who.farmer)
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "the service cannot count requests now",
-            headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
-        ) from None
+        raise _redis_down() from None
     if wait is not None:
-        metrics.limit_hit(limit)
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS, reason, headers={"Retry-After": str(wait)}
-        )
+        raise _over_limit(metrics, limit, reason, wait)
+
+
+def _redis_down() -> HTTPException:
+    """Without Redis nothing can be counted: the limits fail closed."""
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "the service cannot count requests now",
+        headers={"Retry-After": str(REDIS_DOWN_RETRY_S)},
+    )
+
+
+def _over_limit(metrics: Metrics, limit: str, reason: str, wait_s: int) -> HTTPException:
+    metrics.limit_hit(limit)
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS, reason, headers={"Retry-After": str(wait_s)}
+    )
+
+
+def _refusal(refused: HTTPException) -> ErrorOut:
+    """The hold's 429 or 503 as a stream's `error` event: what happened and when to come back."""
+    retry = (refused.headers or {}).get("Retry-After")
+    retry_after_s = None if retry is None else int(retry)
+    if refused.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        return ErrorOut(message=BUDGET_SPENT_MESSAGE, retry_after_s=retry_after_s)
+    return ErrorOut(retry_after_s=retry_after_s)
 
 
 def _refuse_unavailable(trace: Trace, service: Service, who: Caller) -> None:
@@ -609,25 +635,59 @@ async def _cache_key(service: Service, desk: FarmerDesk, who: Caller, question: 
 
 
 async def _charged(
-    service: Service, who: Caller, desk: FarmerDesk, run: Callable[[], Awaitable[Trace]]
+    service: Service,
+    who: Caller,
+    desk: FarmerDesk,
+    metrics: Metrics,
+    run: Callable[[], Awaitable[Trace]],
 ) -> Trace:
     """`run`, paid by the key: its most cost held before it, the rest given back at its end
-    (limits.py). Cancelled mid-way, it keeps the hold; raising, it gets the hold back.
-    A yes or a no pays only for what it ran: the question before it has paid the rest."""
-    held, at = desk.agent.limits.max_cost_usd, service.clock()
-    await _charge(service, who, held, at)
+    (limits.py). The hold is the budget's check (#69): a spent day is a 429, no Redis a 503,
+    before any model call. Cancelled or raising mid-way, the run keeps the main model's most
+    cost: what it paid is not known, nothing a client could cause runs for free, and a few lost
+    connections do not spend the day (a run cut short on the fallback may pay less than it
+    spent). A yes or a no to no waiting question (NothingToConfirm) called no model: its hold
+    goes back. A yes or a no pays only for what it ran: the question before it has paid the
+    rest."""
+    held, at = _most_cost_usd(desk.agent), service.clock()
+    await _hold(service, who, metrics, held, at)
     try:
         trace = await run()
-    except Exception:
+    except NothingToConfirm:
         await _charge(service, who, -held, at)
+        raise
+    except BaseException:  # cancelled (a farmer gone) or raising: re-raised after the charge
+        with anyio.CancelScope(shield=True):
+            await _charge(service, who, desk.agent.limits.max_cost_usd - held, at)
         raise
     with anyio.CancelScope(shield=True):  # a farmer leaving now must not cost the whole hold
         await _charge(service, who, trace.request_cost_usd - held, at)
     return trace
 
 
+def _most_cost_usd(agent: Agent) -> float:
+    """The most a run may cost: the limit of the dearest model of its chain, as a fallback may
+    take over mid-run (#52) and think under its own max_cost_usd."""
+    own = agent.limits.max_cost_usd
+    return max([own, *(own if f.max_cost_usd is None else f.max_cost_usd for f in agent.fallbacks)])
+
+
+async def _hold(
+    service: Service, who: Caller, metrics: Metrics, amount_usd: float, at: datetime
+) -> None:
+    budget = service.config.daily_budget_usd
+    try:
+        wait = await hold(service.redis, who.key_id, amount_usd, budget, at)
+    except RedisError:
+        logger.exception("hold of farmer %s not taken", who.farmer)
+        raise _redis_down() from None
+    if wait is not None:
+        raise _over_limit(metrics, "budget", BUDGET_SPENT, wait)
+
+
 async def _charge(service: Service, who: Caller, amount_usd: float, at: datetime) -> None:
-    """The farmer is served either way: a failed charge goes to the log, not to the farmer."""
+    """The farmer is served either way: a failed charge goes to the log, not to the farmer.
+    The hold stays then: the farmer may pay too much, never too little."""
     try:
         await charge(service.redis, who.key_id, amount_usd, at)
     except RedisError:

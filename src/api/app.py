@@ -5,9 +5,10 @@
          -H "X-API-Key: $GARMAN_KEY" -d '{"question": "Які в мене договори?"}'
 
 - POST /ask: the answer as one JSON (AskResponse) when the run ends.
-- POST /ask/stream: Server-Sent Events as the run goes: `token` (the model's text, chunk by
-  chunk), `step` (a model call ended, with the tools it asked for), then `done` (the same
-  AskResponse) or `error` (something broke mid-way; the details are in the log).
+- POST /ask/stream: Server-Sent Events as the run goes: `token` (the model's text, a sentence
+  at a time, its contacts masked), `step` (a model call ended, with the tools it asked for),
+  then `done` (the same AskResponse) or `error` (something broke mid-way; the details are in
+  the log).
   A farmer gone mid-way (the connection closed) cancels the run, and the model stops writing;
   such a run keeps its hold on the budget (below). /ask has no such check: a run it started
   goes on to its end, so a client that may leave early uses the stream.
@@ -50,6 +51,8 @@ The guardrails (#53, src/guardrails/): a question that fires an injection rule i
 the model, charged nothing; any other is masked (masking.mask_pii) before the cache key, the
 model, the trace and the memory. The answer is checked by code before the farmer or the cache
 gets it: personal data left in it masked, a copy of the system prompt withdrawn (`withdrawn`).
+A stream masks it a sentence at a time, before the sentence goes out, and the trace line keeps
+it masked too (#70).
 
 A request the schemas refuse is a 422 before any model call. A failure of the service itself is
 a 500 with a message for the farmer, and the error in the log.
@@ -124,8 +127,14 @@ from src.api.uploads import (
     receive_upload,
     run_upload,
 )
-from src.documents.masking import mask_pii, unmask
-from src.guardrails.output import WITHDRAWN_ANSWER, checked_answer, prompt_runs, repeats
+from src.documents.masking import mask_contacts, mask_pii, unmask
+from src.guardrails.output import (
+    WITHDRAWN_ANSWER,
+    checked_answer,
+    masked_trace,
+    prompt_runs,
+    repeats,
+)
 from src.observability.metrics import CONTENT_TYPE, Metrics
 from src.observability.middleware import TRACE_HEADER, TRACE_STATE, ObservedRequests
 from src.observability.stages import StageClock, current_scope, stage_timings, timed
@@ -271,7 +280,7 @@ async def ask_once(
 async def ask_streamed(
     question: QuestionDep, service: ServiceDep, who: CallerDep, desk: DeskDep, metrics: MetricsDep
 ) -> AsyncIterator[ServerSentEvent]:
-    held, step = "", 1  # the start of a tag cut between two chunks (stream.release), and its step
+    held, step = "", 1  # the text of a sentence not yet ended (stream.release), and its step
     # what the model has written so far, checked before each chunk goes out (#53)
     written, stopped = "", False
     min_words = service.guardrails.leak_min_words
@@ -485,13 +494,14 @@ def _trace_id() -> str | None:
 async def _observed(service: Service, metrics: Metrics, ran: Trace, *, withdrawn: bool) -> None:
     """A run's end, seen by the service (#54): its trace line with the request's trace id and
     stages, the metrics, the alert. Called once the answer is checked, so its time is in the
-    stages; the line keeps what the model wrote, as the agent's own lines do.
+    stages; the line keeps what the model wrote, as the agent's own lines do, its contacts
+    masked (#70).
 
     The metrics and the alert first: a paid run is counted even when its line cannot be
     written, and a disk that fails costs the farmer no answer, only a line in the log."""
     scope = current_scope()
     stages = stage_timings(ran, scope.clock if scope is not None else StageClock())
-    trace = ran.model_copy(update={"trace_id": _trace_id(), "stages": stages})
+    trace = masked_trace(ran).model_copy(update={"trace_id": _trace_id(), "stages": stages})
     metrics.run_done(trace, stages)
     if withdrawn:
         metrics.guardrail_block("answer")
@@ -521,7 +531,7 @@ async def _gauge_budget(service: Service, metrics: Metrics) -> None:
 
 def _checked(trace: Trace, desk: FarmerDesk, service: Service) -> tuple[Trace, bool]:
     """The trace with its answer checked by code (guardrails/output.py), and whether the
-    answer was withdrawn. The trace on disk keeps what the model wrote."""
+    answer was withdrawn. The trace on disk keeps what the model wrote (masked_trace)."""
     if trace.answer is None:
         return trace, False
     min_words = service.guardrails.leak_min_words
@@ -649,7 +659,8 @@ async def _ask(
 
 
 def _token(step: int, text: str, desk: FarmerDesk) -> ServerSentEvent:
-    shown = TokenOut(step=step, text=unmask(text, desk.identity))
+    """Whole sentences (stream.release): contacts masked, then the farmer's own details back."""
+    shown = TokenOut(step=step, text=unmask(mask_contacts(text), desk.identity))
     return ServerSentEvent(event="token", data=shown)
 
 

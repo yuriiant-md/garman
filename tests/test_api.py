@@ -41,8 +41,8 @@ from src.api.service import (
     farmers_in,
     load_fallback,
 )
-from src.api.stream import MAX_TAG_CHARS, release, watched
-from src.documents.masking import FarmerIdentity
+from src.api.stream import release, watched
+from src.documents.masking import FarmerIdentity, mask_contacts
 from src.llm.calls import CallKind, ModelCallError
 from src.servers.contract_access import ContractShelf
 from tests.agent_fixtures import MEMORY, Clock, FakeModel, turn
@@ -462,10 +462,10 @@ async def test_the_stream_tells_the_fallback_and_drops_the_text_of_the_failed_ca
         reply = await client.post("/ask/stream", json=QUESTION)
 
     told = events(reply.text)
-    assert [kind for kind, _ in told] == ["token", "fallback", "token", "token", "step", "done"]
-    assert told[1][1] == {"step": 1, "model": "haiku-4.5"}
-    # the tag the failed call was cut in is dropped, not shown with the fallback's text
-    assert "".join(str(data["text"]) for kind, data in told[2:] if kind == "token") == "Готово."
+    assert [kind for kind, _ in told] == ["fallback", "token", "step", "done"]
+    assert told[0][1] == {"step": 1, "model": "haiku-4.5"}
+    # the failed call's text, held until its sentence ends, is dropped: never shown
+    assert "".join(str(data["text"]) for kind, data in told if kind == "token") == "Готово."
 
 
 async def test_a_confirmation_that_acted_is_told_even_with_every_model_down(
@@ -591,8 +591,9 @@ async def test_the_stream_tells_tokens_and_steps_in_order_then_done(
     assert reply.headers["content-type"].startswith("text/event-stream")
     told = events(reply.text)
     kinds = [kind for kind, _ in told]
-    assert kinds == ["token", "token", "step", "token", "token", "step", "done"]
-    assert told[2][1] == {"step": 1, "tools": ["search_corpus"]}
+    # each step's text held until its sentence ends: one token, not its two chunks
+    assert kinds == ["token", "step", "token", "step", "done"]
+    assert told[1][1] == {"step": 1, "tools": ["search_corpus"]}
     answer = [data["text"] for kind, data in told if kind == "token" and data["step"] == 2]
     # the tag cut between two chunks came back whole, then unmasked
     assert "".join(map(str, answer)) == SHOWN
@@ -606,7 +607,7 @@ async def test_a_failure_mid_stream_ends_it_with_an_error_event(tmp_path: Path) 
         reply = await client.post("/ask/stream", json=QUESTION)
 
     told = events(reply.text)
-    assert [kind for kind, _ in told] == ["token", "token", "step", "error"]
+    assert [kind for kind, _ in told] == ["token", "step", "error"]
     assert told[-1][1] == ErrorOut().model_dump()
     assert "sk-ant" not in reply.text
 
@@ -626,7 +627,7 @@ class StallingModel:
         on_text: TextSink | None = None,
     ) -> ModelTurn:
         if on_text is not None:
-            on_text("Шукаю ")
+            on_text("Шукаю договори. Далі")  # a sentence ended: let out at once (stream.release)
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -776,21 +777,55 @@ async def test_two_pauses_of_one_thread_are_each_paid_once_a_no_too(
     assert float(await redis.get(day)) == pytest.approx(done["cost_usd"])  # three steps, once
 
 
-# --- a tag cut between two chunks
+# --- the text held until its sentence ends (#70)
 
 
 @pytest.mark.parametrize(
     "held, text, shown, kept",
     [
-        ("", "Договори [ГОСПО", "Договори ", "[ГОСПО"),
-        ("[ГОСПО", "ДАРСТВО]: k_001.", "[ГОСПОДАРСТВО]: k_001.", ""),
-        ("", "без тегів", "без тегів", ""),
-        ("", "[S1] і [", "[S1] і ", "["),
-        ("", "[" + "x" * MAX_TAG_CHARS, "[" + "x" * MAX_TAG_CHARS, ""),  # no tag of ours
+        ("", "Договори [ГОСПО", "", "Договори [ГОСПО"),  # a tag cut between two chunks
+        ("Договори [ГОСПО", "ДАРСТВО]: k_001. Далі", "Договори [ГОСПОДАРСТВО]: k_001. ", "Далі"),
+        ("", "Телефон +380 50 123", "", "Телефон +380 50 123"),  # a phone cut between two
+        ("Телефон +380 50 123", " 45 67. Далі", "Телефон +380 50 123 45 67. ", "Далі"),
+        ("", "Кінець. ", "", "Кінець. "),  # what follows the end is not known yet
+        ("", "Тел. 2-31-", "", "Тел. 2-31-"),  # the dot of a phone's cue ends no sentence
+        ("", "Тел. відд. 2", "", "Тел. відд. 2"),  # nor one in the words after the cue
+        ("", "Тел. відд. 2-31-98. Далі", "Тел. відд. 2-31-98. ", "Далі"),
+        ("", "Телефон +380\n50 123", "", "Телефон +380\n50 123"),  # a new line in a phone
+        ("", "Пункт 7.2. 1", "", "Пункт 7.2. 1"),  # nor before a number
+        ("", "Пишіть на ivan@agro.com.ua", "", "Пишіть на ivan@agro.com.ua"),  # no end in it
+        ("", "Пункт 7.2 договору", "", "Пункт 7.2 договору"),  # nor in a number
+        ("", "Пеня — 10 %.", "", "Пеня — 10 %."),  # its end is known when a space follows
+        ("", "Перше! Друге? Третє… Ні", "Перше! Друге? Третє… ", "Ні"),
+        ("", "Рядок таблиці\nНаступний", "Рядок таблиці\n", "Наступний"),
     ],
 )
-def test_a_cut_tag_is_held_until_its_end_comes(held: str, text: str, shown: str, kept: str) -> None:
+def test_the_text_is_held_until_its_sentence_ends(
+    held: str, text: str, shown: str, kept: str
+) -> None:
     assert release(held, text) == (shown, kept)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Тел. 2-31-98, 2-16-98. Далі.",
+        "Тел. відділу збуту 2-31-98. Далі.",  # the cue's reach: 12 signs, masking.CODE_PATTERNS
+        "Моб.: +380\n50 123 45 67. Пишіть на petrenko@example.com. Далі.",
+        "Пункт 7.2. Телефон (04137) 5-4.3-08. Далі.",
+    ],
+)
+def test_a_stream_cut_anywhere_masks_as_the_whole_text_does(text: str) -> None:
+    # stream.release and masking.mask_contacts must agree: a cut never splits a contact
+    def digits(masked: str) -> str:
+        return "".join(sign for sign in masked if sign.isdigit())
+
+    whole = digits(mask_contacts(text))
+    for at in range(1, len(text)):
+        shown, held = release("", text[:at])
+        later, held = release(held, text[at:])
+        streamed = "".join(mask_contacts(part) for part in (shown, later, held))
+        assert digits(streamed) == whole, text[:at]
 
 
 # --- the farmers the service opens
@@ -893,6 +928,6 @@ async def test_text_held_for_a_tag_is_not_lost_when_the_model_breaks_off(tmp_pat
         reply = await client.post("/ask/stream", json=QUESTION)
 
     told = events(reply.text)
-    assert [kind for kind, _ in told] == ["token", "token", "error"]
+    assert [kind for kind, _ in told] == ["token", "error"]
     assert "".join(str(data["text"]) for kind, data in told if kind == "token") == "Ваше [ГОСПО"
     assert told[-1][1]["retry_after_s"] == CONFIG.unavailable_retry_s

@@ -10,12 +10,20 @@
 
 A stream shows the text before the answer ends, so src/api/app.py checks what it has let out
 before each chunk (repeats): once the text holds such a run, no more tokens go out, and the
-`done` event carries the notice. At most the first min_words - 1 words of a copy are shown.
+`done` event carries the notice. At most the first min_words - 1 words of a copy are shown. Its
+contacts are masked a sentence at a time, before the sentence goes out (#70, src/api/stream.py).
+
+The trace line keeps what the model wrote, a withdrawn answer too, so that it shows why it was
+withdrawn; but with its contacts masked, in the answer and in each step's text (masked_trace).
+The tool calls' arguments and results are kept as they are: the model reads only masked text
+(the question masked at the service's door, the contracts by the contracts server), so they
+hold tags already; the answer's mask is the second lock, not the first.
 """
 
 import re
 from dataclasses import dataclass
 
+from src.agents.trace import Trace
 from src.documents.masking import mask_contacts
 
 WITHDRAWN_ANSWER = (
@@ -35,6 +43,15 @@ def checked_answer(answer: str, system: str, min_words: int) -> CheckedAnswer:
     if leaks(answer, system, min_words):
         return CheckedAnswer(WITHDRAWN_ANSWER, withdrawn=True)
     return CheckedAnswer(mask_contacts(answer), withdrawn=False)
+
+
+def masked_trace(trace: Trace) -> Trace:
+    """The trace as its line is written (#70): contacts masked in the answer and the steps."""
+    steps = tuple(
+        step.model_copy(update={"text": mask_contacts(step.text)}) for step in trace.steps
+    )
+    answer = None if trace.answer is None else mask_contacts(trace.answer)
+    return trace.model_copy(update={"answer": answer, "steps": steps})
 
 
 def leaks(answer: str, system: str, min_words: int) -> bool:

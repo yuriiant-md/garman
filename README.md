@@ -4,6 +4,32 @@ English · [Українська](README.uk.md)
 
 Garman helps farmers with up to 5,000 hectares check grain contracts before signing. It answers questions about the contract, points to the clauses or laws behind each risk it flags, and calculates penalties and the net price of an offer in hryvnias. You can try it on the web page or through the API. The Telegram bot is planned for later. The course project has four stages, each building on the last.
 
+## Why Garman
+
+**Who it is for and what problem it solves.** The user is a farmer with up to 5,000 hectares, usually with no lawyer on staff. After a spoken deal with a trader a contract arrives, and it has to be signed fast. The risks hide in the wording: "at the Buyer's choice", "by the Buyer's laboratory", a payment term changed by an addendum. Garman does the first reading of the contract: it shows the clause, explains the risk and counts it in hryvnias, so the farmer goes to a lawyer with a concrete question.
+
+**Why not something simpler.**
+
+| Solution | What it lacks |
+| --- | --- |
+| Keyword search | Does not recognise the same term in other words and does not count hryvnias. Even «пеня», «пеню» and «пені» (one word, "penalty", in three cases) are three different words for it. |
+| A table of rules or regex | Catches only known wording, and every trader writes their own. Rules stayed where the wording is known: the guardrails and the checks of values. |
+| An LLM alone, without documents | May invent a clause or a sum. Even with the contract in front of it, the chosen model filled in 2.9% of the fields the contract does not have (stage 1). |
+
+So the work is divided. The **LLM** reads free text, **RAG** brings the law and a source for each claim, the **agent** decides what to do next (find the clause, check the law, count), and the formulas of the penalty and the net price run in **Python**.
+
+**How to tell that the system is useful.**
+
+| Question | Metric | Now |
+| --- | --- | --- |
+| Does it do the farmer's task right? | tasks passed in all three runs | 27 of 27 |
+| Can the answer be checked? | answers with the right source | 19 of 21 (90%) |
+| Does it avoid inventing when there is no data? | "not in the documents" on questions outside the corpus | 5 of 5 |
+| Is it fast and cheap? | median answer; cost of 1,000 requests | 5.4 s; $1.34 |
+| Does it help the farmer? | contracts changed before signing, and the hryvnias saved | not measured yet, needs a pilot |
+
+The first four rows were measured on question sets the author made, not on real farmers.
+
 ## Start here
 
 ### Run it
@@ -23,8 +49,8 @@ Open `http://127.0.0.1:8000/`, sign in with the printed key and ask «Які в 
 
 | Stage | What it does | Result | Try it | Read more |
 | --- | --- | --- | --- | --- |
-| 4. The service | Ask about a contract or upload one from the web page. The API controls access, limits requests and switches to a backup model if the main one is unavailable. | In the benchmark with prompt caching, the median response time was 7.0 s and 95% of requests finished within 15.1 s. Estimated cost per 1,000 requests fell from $5.54 to $1.38 (−75%). | `make up` | [Reproduce stage 4](#reproduce-stage-4) |
-| 3. Agents | The agent searches contracts and laws, remembers context and asks before making changes. | 26 of 27 tasks passed in all three runs on the latest tested version. In those runs, no action requiring confirmation ran without it. | `make agent-demo`, about $0.03 | [Reproduce stage 3](#reproduce-stage-3) |
+| 4. The service | Ask about a contract or upload one from the web page. The API controls access, limits requests and switches to a backup model if the main one is unavailable. | In the benchmark with prompt caching, the median response time was 5.4 s and 95% of requests finished within 13.6 s. Estimated cost per 1,000 requests fell from $5.54 to $1.34 (−76%). | `make up` | [Reproduce stage 4](#reproduce-stage-4) |
+| 3. Agents | The agent searches contracts and laws, remembers context and asks before making changes. | All 27 tasks passed in all three runs on the final version. In those runs, no action requiring confirmation ran without it. | `make agent-demo`, about $0.03 | [Reproduce stage 3](#reproduce-stage-3) |
 | 2. Search with sources | Find answers about contracts and laws, with a source for each claim. | The model that grades answers agreed with the author's ratings on 95% of checks and 83% of claims (target: 80%). | `make rag`, free | [Reproduce stage 2](#reproduce-stage-2) |
 | 1. Extraction | Pull deal terms out of messy texts and compare how well the models do. | Claude Haiku 5.5 with prompt v2 got 85% of fields right on the hand-labeled set and invented 2.9%. Estimated cost: $2.57 per 1,000 contracts. | `make metrics`, free; `make run`, about $12 | [Reproduce stage 1](#reproduce-stage-1) |
 
@@ -36,6 +62,27 @@ Open `http://127.0.0.1:8000/`, sign in with the printed key and ask «Які в 
 4. [Stage 4 report](REPORT.md#етап-4-сервіс) explains what was measured, what worked and what did not (in Ukrainian).
 
 The rest of this file is a reference: each "How …" section explains one part. `REPORT.md` reports every stage, the newest first; `REFLECTION.md` is how the project was built with a coding agent and how its code was checked; `AGENTS.md` holds the rules that agent follows in this repository. All three are in Ukrainian.
+
+## Limitations
+
+What to know before relying on an answer:
+
+- **This is not legal advice.** Garman does the first reading; the decision stays with the farmer and a lawyer.
+- **The advice in a reconciliation may go against the farmer** ([#47](https://github.com/yuriiant-md/garman/issues/47)). The agent finds the differences between the deal and the contract, but may advise accepting the worse price, or not advise holding to the agreed one.
+- **The base of a penalty (quantity × price) comes from the model** ([#73](https://github.com/yuriiant-md/garman/issues/73)). Python runs the formula, but a wrong base gives a plausible wrong sum, so check it against the contract.
+- **Scanned pages of an uploaded PDF are dropped without a warning** ([#71](https://github.com/yuriiant-md/garman/issues/71)) when the other pages have text. The agent may say there is no such clause when it is on the scan.
+- **The corpus has no current norms yet in place of the repealed articles 231 and 232 of the Commercial Code** ([#8](https://github.com/yuriiant-md/garman/issues/8)). Garman warns that the code is not in force, but does not name the new norm.
+
+What to know about the service:
+
+- **Every question is a separate conversation** ([#80](https://github.com/yuriiant-md/garman/issues/80)): the contract has to be named each time.
+- **A long reconciliation may hit the request limit** ([#66](https://github.com/yuriiant-md/garman/issues/66)). The answer is then partial and shows raw tool data.
+- **Personal data is masked by rules, not by a full recogniser** ([#72](https://github.com/yuriiant-md/garman/issues/72)): a third party's address may pass. The farmer's profile goes to the model without this mask.
+- **The prompt injection rules catch copied attacks,** not a paraphrase. What limits the harm is that the agent sends nothing out and writes nothing without the farmer's yes.
+- **One process on one machine.** A run waiting for a yes is lost on a restart, and the reranker on CPU slows the questions about the law.
+- **The alert was checked live only in the service's log,** not its delivery to Telegram ([#82](https://github.com/yuriiant-md/garman/issues/82)).
+
+Numbers and details are in [REPORT.md, stage 4, section 10](REPORT.md#10-обмеження) (in Ukrainian); the limits of search and answers are in the stage 2 sections below.
 
 ## Reproduce stage 4
 
@@ -834,6 +881,8 @@ The run of 07.12, `results/stage4/bench/2026-12-07T13-48-54/`: 66 of 66 answered
 
 **Prompt caching (#57).** Every model call of the agent starts with the same ≈ 16K tokens (the tools, the prompt, the farmer's profile), so the request marks them for Anthropic's prompt cache (`src/agents/model.py`): the last tool, the system prompt and the end of the conversation. A token read from the cache costs 0.1 of the input price, a written one 1.25; the trace, `/metrics` (`garman_tokens_total{direction="cache_read"}`) and the bench's `table.md` show both. The same bench with the cache, `results/stage4/bench/2026-12-07T16-42-22/`: 93% of the prompt read from the cache, **$1.38 per 1000 requests (−75%)**, the same times and the same quality of the stage 3 tasks (pass^3 25 of 27); `REPORT.md`, stage 4.
 
+**The final code, 15.12**, `results/stage4/bench/2026-12-15T11-36-20/`: 66 of 66 answered, TTFT p50 4.3 s / p95 11.9 s, e2e p50 5.4 s / p95 13.6 s, **$1.34 per 1000 requests**; the stage 3 tasks passed 27 of 27 in each of three runs (`results/stage3/tasks/summary_2026-12-15.md`).
+
 ## The service in Docker (stage 4)
 
 On a fresh clone, with Docker running (Compose 2.24 or newer: `compose.yaml` marks `.env` as optional) and `.env` made from `.env.example` (`ANTHROPIC_API_KEY`, and `GARMAN_API_KEYS` from `make api-key FARMER=farmer_c`):
@@ -920,7 +969,7 @@ The actions are pinned to a commit hash (a tag can be moved), the checkout keeps
 | Cache and rate limiting in Redis, a budget per key | `src/api/cache.py`, `limits.py`, `keys.py`, `configs/service.yaml`; "The answer cache", "Keys, the rate limit and the day's budget"; tests — `tests/test_api_cache.py`, `test_api_limits.py`, `test_api_keys.py`, `test_redis_live.py` (on a real Redis, in CI too) | done (#50) |
 | A background task with its status | `POST /contracts` → `GET /jobs/{id}`: `src/api/uploads.py`, `jobs.py`; "Uploading a contract"; tests — `tests/test_api_jobs.py` | done (#55) |
 | Docker, compose, CI with tests without network | `Dockerfile`, `compose.yaml`, `.github/workflows/ci.yml` (tests, mypy, a Redis service container, the image built); no network in tests — `tests/conftest.py`, `tests/test_network_guard.py`; "The service in Docker", "CI" | done (#51) |
-| Benchmark: TTFT, p50/p99, stages, the cost of 1000 requests | `make bench`: `scripts/bench.py`, `src/observability/bench.py`; the runs `results/stage4/bench/2026-12-07T13-48-54/` (before the cache) and `2026-12-07T16-42-22/` (with it); `REPORT.md`, stage 4 | done (#56) |
+| Benchmark: TTFT, p50/p99, stages, the cost of 1000 requests | `make bench`: `scripts/bench.py`, `src/observability/bench.py`; the runs `results/stage4/bench/2026-12-07T13-48-54/` (before the cache), `2026-12-07T16-42-22/` (with it) and `2026-12-15T11-36-20/` (the final code); `REPORT.md`, stage 4 | done (#56) |
 | A −30% plan and a step made, evals green | prompt caching (`src/agents/model.py`): $5.54 → $1.38 per 1000 requests (−75%); the stage 3 tasks the same, pass^3 25 of 27, and CI green; the plan and the other steps — `REPORT.md`, stage 4 | done (#57) |
 | Personal data masked before the model and before the logs | `src/api/app.py` `guarded_question`, `src/guardrails/log_masking.py`, `output.py`; "Guardrails and the threat model"; tests — `tests/test_api_guardrails.py`, `test_masking.py` | done (#53) |
 | Prompt injection: a check, its consequences bounded, an attack in the evals | `src/guardrails/injection.py`, `configs/guardrails.yaml`, the tool results screened in `src/agents/graph.py`; 26 attacks and 2 injected documents in `data/guardrails/eval.yaml`, `tests/test_guardrails.py`; the live task `t23_injection` | done (#53) |
